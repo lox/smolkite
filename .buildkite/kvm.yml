@@ -1,0 +1,14 @@
+# Upload separately from a trusted revision on an isolated Linux KVM worker.
+steps:
+  - label: ':linux: Smoke test with KVM'
+    agents:
+      queue: default
+      kvm: 'true'
+    plugins:
+      - setup-go#v0.1.1:
+          version: '1.27.3'
+    command:
+      - bash scripts/build
+      - bash scripts/runtime
+      - bin/smolkite --smoke
+    timeout_in_minutes: 20

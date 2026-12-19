@@ -1,0 +1,19 @@
+agents:
+  queue: default
+
+steps:
+  - label: ':go: Test and build Linux amd64'
+    key: build
+    plugins:
+      - setup-go#v0.1.1:
+          version: '1.27.3'
+    command:
+      - test -z "$$(gofmt -l .)"
+      - go vet ./...
+      - go test -race ./...
+      - bash scripts/build
+      - bin/smolkite --help
+      - buildkite-agent pipeline upload --dry-run .buildkite/kvm.yml
+      - tar -czf bin/smolkite-linux-amd64.tar.gz -C bin smolkite buildkite-agent
+    artifact_paths: bin/smolkite-linux-amd64.tar.gz
+    timeout_in_minutes: 20

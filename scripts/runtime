@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+archive=smolvm-1.42.0-linux-x86_64.tar.gz
+digest=e22af1f25fd09c83f6c93e45d747fe853a2428c6d30abbbd071eac984ea40ee6
+mkdir -p bin
+tmp=$(mktemp -d bin/runtime.XXXXXXXX)
+trap 'rm -rf "$tmp"' EXIT
+curl -fsSL "https://github.com/smol-machines/smolvm/releases/download/v1.42.0/$archive" -o "$tmp/$archive"
+echo "$digest  $tmp/$archive" | sha256sum -c -
+tar -xzf "$tmp/$archive" -C "$tmp"
+rm -rf bin/runtime
+mv "$tmp/${archive%.tar.gz}" bin/runtime
+bin/runtime/smolvm --version
