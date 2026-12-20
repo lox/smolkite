@@ -11,9 +11,9 @@ import (
 	"time"
 )
 
-// The host selects a single project's cache. Never use a job's Host header,
+// The host selects the cache. Never use a job's Host header,
 // environment proxy, or repository name to decide where to send requests.
-func serveCache(socket string, port int) (*http.Server, error) {
+func serveCache(socket string, port int, buildCache bool) (*http.Server, error) {
 	target := &url.URL{Scheme: "http", Host: fmt.Sprintf("127.0.0.1:%d", port)}
 	transport := &http.Transport{ResponseHeaderTimeout: 30 * time.Second, IdleConnTimeout: 30 * time.Second}
 	proxy := &httputil.ReverseProxy{Transport: transport, Rewrite: func(r *httputil.ProxyRequest) {
@@ -22,8 +22,12 @@ func serveCache(socket string, port int) (*http.Server, error) {
 		r.Out.Header.Del("Cookie")
 	}}
 	mux := http.NewServeMux()
-	for _, route := range []string{"GET /health", "GET /goproxy/", "GET /npm/", "GET /buildcache/{id}", "PUT /buildcache/{id}"} {
+	for _, route := range []string{"GET /health", "GET /goproxy/", "GET /npm/"} {
 		mux.Handle(route, proxy)
+	}
+	if buildCache {
+		mux.Handle("GET /buildcache/{id}", proxy)
+		mux.Handle("PUT /buildcache/{id}", proxy)
 	}
 	listener, err := net.Listen("unix", socket)
 	if err != nil {

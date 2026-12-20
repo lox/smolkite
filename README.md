@@ -77,7 +77,7 @@ also trusts local host processes. Use a dedicated server without upstream
 credentials and only public dependencies. Keep `go.sum` and npm lockfiles in Git.
 
 Cache mode uses 2 vCPUs and 2 GiB RAM instead of 1 vCPU and 512 MiB. Each
-invocation installs Alpine's Go, Node, npm, C build tools, Bash, coreutils and
+single-job invocation installs Alpine's Go, Node, npm, C build tools, Bash, coreutils and
 socat. This does not install project-specific toolchains or restore Buildkite
 cache archives. Use `go test -count=1 -race ./...` to rerun tests while reusing
 compiled packages.
@@ -99,8 +99,19 @@ systemd example. Adjust the install path and queue before enabling it.
 
 Use `BUILDKITE_BOOTSTRAP_PHASES: checkout,command` for public GitHub jobs
 with resolved commits. The guest cannot reach Buildkite for metadata calls.
-Use `command` alone for jobs without checkout. Persistent workers reject
-`--cache-port` because jobs from different projects can share a queue.
+Use `command` alone for jobs without checkout.
+
+For the systemd example, run `bash scripts/guest-tools` in the release
+directory first, then install both `scripts/smolkite*.service` units. The
+worker starts `smolkite-downloads.service` on loopback port 18134. With
+`--queue` and `--cache-port`, guests can fetch public Go modules and npm
+packages but cannot read or write compiled objects across jobs.
+
+The parent unpacks `bin/guest-tools.tar.gz` once at startup. It includes
+mise 2026.12.3, Go 1.26.8 and Node 22.20.0 (the unofficial musl build).
+Run `mise exec go node -- .buildkite/check` in a trusted checkout with
+`MISE_TRUSTED_CONFIG_PATHS` set to the checkout directory. The worker sets
+`MISE_DATA_DIR=/opt/mise` and `MISE_OFFLINE=1` in the guest.
 
 ## Run one scheduled job
 

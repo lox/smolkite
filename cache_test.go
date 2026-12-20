@@ -19,7 +19,8 @@ func TestCacheSocket(t *testing.T) {
 	}))
 	defer upstream.Close()
 	socket := filepath.Join(t.TempDir(), "cache.sock")
-	srv, err := serveCache(socket, upstream.Listener.Addr().(*net.TCPAddr).Port)
+	port := upstream.Listener.Addr().(*net.TCPAddr).Port
+	srv, err := serveCache(socket, port, true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -28,6 +29,22 @@ func TestCacheSocket(t *testing.T) {
 		return new(net.Dialer).DialContext(ctx, "unix", socket)
 	}}}
 	defer client.CloseIdleConnections()
+	t.Run("shared queue", func(t *testing.T) {
+		shared := filepath.Join(t.TempDir(), "cache.sock")
+		server, err := serveCache(shared, port, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer server.Close()
+		for _, method := range []string{"GET", "PUT"} {
+			req := httptest.NewRequest(method, "/buildcache/abc", nil)
+			res := httptest.NewRecorder()
+			server.Handler.ServeHTTP(res, req)
+			if res.Code != http.StatusNotFound {
+				t.Fatalf("shared %s build cache: got %d, want 404", method, res.Code)
+			}
+		}
+	})
 	for _, tc := range []struct {
 		method, path string
 		status       int

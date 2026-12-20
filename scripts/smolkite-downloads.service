@@ -1,0 +1,18 @@
+[Unit]
+Description=Smolkite public dependency cache
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+DynamicUser=yes
+CacheDirectory=smolkite-downloads
+CacheDirectoryMode=0700
+ExecStart=/opt/smolkite/current/bin/content-cache serve --listen 127.0.0.1:18134 --public-base-url http://127.0.0.1:8080 --storage %C/smolkite-downloads --cache-max-size 2147483648 --metrics-prometheus
+Restart=always
+RestartSec=5s
+PrivateTmp=yes
+ProtectHome=yes
+UMask=0077
+CPUQuota=100%
+MemoryMax=512M
+MemorySwapMax=0

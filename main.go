@@ -20,12 +20,12 @@ func main() {
 	github := flag.Bool("github", false, "install Git and Go and allow guest access to github.com and dl-cdn.alpinelinux.org")
 	cachePort := flag.Int("cache-port", 0, "host loopback port of a dedicated content-cache server (requires --github)")
 	job := flag.String("job", "", "acquire only this Buildkite job ID on the default queue")
-	queue := flag.String("queue", "", "run one persistent worker on this queue (without a shared cache)")
+	queue := flag.String("queue", "", "run one persistent worker on this queue (cache limited to downloads)")
 	token := flag.String("token-file", "", "absolute path to a Buildkite registration token")
 	flag.Parse()
 	local := *smoke && *job == "" && *queue == "" && *token == ""
 	single := *job != "" && *queue == ""
-	worker := *queue != "" && *job == "" && *cachePort == 0
+	worker := *queue != "" && *job == ""
 	live := !*smoke && (single || worker) && filepath.IsAbs(*token)
 	if flag.NArg() != 0 || !(local || live) || *cachePort < 0 || *cachePort > 65535 || (*cachePort != 0 && !*github) {
 		flag.Usage()
@@ -83,7 +83,7 @@ func run(ctx context.Context, dir, job, queue, token string, github bool, cacheP
 	create := []string{"create", "--name", "base"}
 	if cachePort != 0 {
 		socket := filepath.Join(home, "cache.sock")
-		server, err := serveCache(socket, cachePort)
+		server, err := serveCache(socket, cachePort, queue == "")
 		if err != nil {
 			return errors.Join(err, os.RemoveAll(home))
 		}
@@ -91,8 +91,12 @@ func run(ctx context.Context, dir, job, queue, token string, github bool, cacheP
 		create = append(create, "--cpus", "2", "--mem", "2048", "--storage", "4", "--overlay", "4",
 			"--mount-socket", socket+":/run/content-cache.sock",
 			"--env", "GOPROXY=http://127.0.0.1:8080/goproxy",
-			"--env", "GOCACHEPROG=/usr/local/bin/content-cache cacheprog --server http://127.0.0.1:8080",
 			"--env", "NPM_CONFIG_REGISTRY=http://127.0.0.1:8080/npm/")
+		if queue == "" {
+			create = append(create, "--env", "GOCACHEPROG=/usr/local/bin/content-cache cacheprog --server http://127.0.0.1:8080")
+		} else {
+			create = append(create, "--env", "MISE_DATA_DIR=/opt/mise", "--env", "MISE_OFFLINE=1")
+		}
 	} else {
 		create = append(create, "--cpus", "1", "--mem", "512", "--storage", "1", "--overlay", "1")
 	}
@@ -121,16 +125,27 @@ func run(ctx context.Context, dir, job, queue, token string, github bool, cacheP
 	}
 	setup = append(setup, []string{"start", "--name", "base", "--branchable"})
 	if github {
-		install := []string{"exec", "--name", "base", "--", "apk", "add", "--no-cache", "git", "go"}
-		if cachePort != 0 {
-			install = append(install, "bash", "build-base", "coreutils", "nodejs", "npm", "socat")
+		install := []string{"exec", "--name", "base", "--", "apk", "add", "--no-cache", "git"}
+		switch {
+		case cachePort == 0:
+			install = append(install, "go")
+		case queue != "":
+			install = append(install, "bash", "build-base", "coreutils", "socat")
+		default:
+			install = append(install, "go", "bash", "build-base", "coreutils", "nodejs", "npm", "socat")
 		}
 		setup = append(setup, install)
 		setup = append(setup, []string{"exec", "--name", "base", "--", "git", "config", "--system", "url.https://github.com/.insteadOf", "git@github.com:"})
 	}
 	if cachePort != 0 {
+		if queue == "" {
+			setup = append(setup, []string{"cp", "--mode", "755", filepath.Join(dir, "content-cache"), "base:/usr/local/bin/content-cache"})
+		} else {
+			setup = append(setup,
+				[]string{"cp", filepath.Join(dir, "guest-tools.tar.gz"), "base:/tmp/guest-tools.tar.gz"},
+				[]string{"exec", "--name", "base", "--", "sh", "-ec", "tar xzf /tmp/guest-tools.tar.gz -C / && rm /tmp/guest-tools.tar.gz && mise --version"})
+		}
 		setup = append(setup,
-			[]string{"cp", "--mode", "755", filepath.Join(dir, "content-cache"), "base:/usr/local/bin/content-cache"},
 			[]string{"exec", "--name", "base", "--detach", "--", "socat", "TCP4-LISTEN:8080,bind=127.0.0.1,reuseaddr,fork", "UNIX-CONNECT:/run/content-cache.sock"},
 			[]string{"exec", "--name", "base", "--", "sh", "-ec", `for i in 1 2 3 4 5; do
   wget -T 2 -qO /dev/null http://127.0.0.1:8080/health && exit 0

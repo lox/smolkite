@@ -1,0 +1,22 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Assemble the pinned Linux amd64 tools outside of the network-restricted guest.
+mkdir -p bin
+tmp=$(mktemp -d bin/guest-tools.XXXXXXXX)
+trap 'rm -rf "$tmp"' EXIT
+fetch() {
+  curl -fsSL --retry 2 --max-time 180 "$1" -o "$tmp/archive"
+  echo "$2  $tmp/archive" | sha256sum -c -
+  mkdir -p "$tmp/root/$3"
+  tar xzf "$tmp/archive" --strip-components=1 -C "$tmp/root/$3"
+}
+fetch https://go.dev/dl/go1.26.8.linux-amd64.tar.gz \
+  d0f743b33e8d8945e6b1f432edd15785c70507121d6e2a723b21285eddf8b57b opt/mise/installs/go/1.26.8
+fetch https://unofficial-builds.nodejs.org/download/release/v22.20.0/node-v22.20.0-linux-x64-musl.tar.gz \
+  461aafed5eb607357479c6de5df978515d74daf7e0169e972e61c8390c035f1a opt/mise/installs/node/22.20.0
+fetch https://github.com/jdx/mise/releases/download/v2026.12.3/mise-v2026.12.3-linux-x64-musl.tar.gz \
+  17e3120b67781b93da3d49c0dc62e287f2576e338b32f5d1c3095c9de7d2ba1e usr/local
+test -x "$tmp/root/usr/local/bin/mise"
+tar czf "$tmp/tools.tar.gz" -C "$tmp/root" opt usr
+mv "$tmp/tools.tar.gz" bin/guest-tools.tar.gz
