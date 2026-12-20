@@ -17,7 +17,7 @@ import (
 )
 
 // The loopback API exercises the real agent CLI without a Buildkite account.
-func smokeJob(launch func(string, ...string) error, want int, github bool) error {
+func smokeJob(launch func(string, ...string) error, want int, github, cached bool) error {
 	id := rand.Text()
 	command := fmt.Sprintf(`set -eu
 test ! -e /tmp/smolkite-marker
@@ -43,11 +43,20 @@ exit %d`, want, want)
 		env["BUILDKITE_REPO"] = "git@github.com:golang/example.git"
 		env["BUILDKITE_BRANCH"] = "master"
 		env["BUILDKITE_COMMIT"] = "7f05d217867b2af52b0a28c6d1c91df97e1b5b39"
+		prepare := "export GOPROXY=off"
+		if cached {
+			prepare = `test -n "$GOCACHEPROG"
+export GOFLAGS='-race -trimpath'
+go mod download github.com/google/uuid@v1.6.0
+npm pack --ignore-scripts --silent is-number@7.0.0 --pack-destination /tmp
+test -s /tmp/is-number-7.0.0.tgz`
+		}
 		env["BUILDKITE_COMMAND"] = `set -eu
 test "$(git rev-parse HEAD)" = "$BUILDKITE_COMMIT"
 cd hello
-export GOMAXPROCS=1 GOTOOLCHAIN=local GOPROXY=off
-go test ./...
+export GOMAXPROCS=1 GOTOOLCHAIN=local
+` + prepare + `
+go test -count=1 ./...
 go build -o /tmp/hello .
 test "$(/tmp/hello Smolkite)" = 'Hello, Smolkite!'
 nslookup github.com

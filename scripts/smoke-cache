@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Never seed a real project's store with the smoke fixture.
+port=18133
+if (echo >/dev/tcp/127.0.0.1/$port) 2>/dev/null; then
+  echo "Smoke cache port $port is already in use" >&2
+  exit 1
+fi
+store=$(mktemp -d)
+env -i HOME="$store" PATH="$PATH" bin/content-cache serve --listen "127.0.0.1:$port" \
+  --metrics-prometheus --storage "$store" --log-level warn &
+pid=$!
+cleanup() {
+  kill "$pid" 2>/dev/null || true
+  wait "$pid" || true
+  rm -rf "$store"
+}
+trap cleanup EXIT
+curl -fsS --retry 5 --retry-connrefused "http://127.0.0.1:$port/health"
+kill -0 "$pid"
+bin/smolkite --smoke --github --cache-port "$port"
+curl -fsS "http://127.0.0.1:$port/metrics" > "$store/metrics"
+for endpoint in get zip tarball; do
+  grep -E "^content_cache_http_requests_by_endpoint_total\{cache_result=\"hit\",endpoint=\"$endpoint\",.*\} [1-9]" "$store/metrics"
+done

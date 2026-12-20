@@ -68,7 +68,7 @@ esac
 					t.Fatal(err)
 				}
 			}
-			err := run(t.Context(), dir, "demo", token, tc.github)
+			err := run(t.Context(), dir, "demo", token, tc.github, 0)
 			if (err != nil) != (tc.fail != "") {
 				t.Fatalf("unexpected error: %v", err)
 			}

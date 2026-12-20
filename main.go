@@ -18,19 +18,20 @@ import (
 func main() {
 	smoke := flag.Bool("smoke", false, "run test jobs against a loopback API")
 	github := flag.Bool("github", false, "install Git and Go and allow guest access to github.com and dl-cdn.alpinelinux.org")
+	cachePort := flag.Int("cache-port", 0, "host loopback port of a dedicated content-cache server (requires --github)")
 	job := flag.String("job", "", "acquire only this Buildkite job ID on the default queue")
 	token := flag.String("token-file", "", "absolute path to a Buildkite registration token")
 	flag.Parse()
 	local := *smoke && *job == "" && *token == ""
 	live := !*smoke && *job != "" && filepath.IsAbs(*token)
-	if flag.NArg() != 0 || !(local || live) {
+	if flag.NArg() != 0 || !(local || live) || *cachePort < 0 || *cachePort > 65535 || (*cachePort != 0 && !*github) {
 		flag.Usage()
 		os.Exit(2)
 	}
 	exe, err := os.Executable()
 	if err == nil {
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-		err = run(ctx, filepath.Dir(exe), *job, *token, *github)
+		err = run(ctx, filepath.Dir(exe), *job, *token, *github, *cachePort)
 		stop()
 	}
 	if err != nil {
@@ -43,7 +44,7 @@ func main() {
 	}
 }
 
-func run(ctx context.Context, dir, job, token string, github bool) (result error) {
+func run(ctx context.Context, dir, job, token string, github bool, cachePort int) (result error) {
 	// A fresh HOME keeps both the executor and the parent in a private VM store.
 	home, err := os.MkdirTemp("", "smolkite-")
 	if err != nil {
@@ -76,7 +77,22 @@ func run(ctx context.Context, dir, job, token string, github bool) (result error
 		}
 		return nil
 	}
-	create := []string{"create", "--name", "base", "--cpus", "1", "--mem", "512", "--storage", "1", "--overlay", "1"}
+	create := []string{"create", "--name", "base"}
+	if cachePort != 0 {
+		socket := filepath.Join(home, "cache.sock")
+		server, err := serveCache(socket, cachePort)
+		if err != nil {
+			return errors.Join(err, os.RemoveAll(home))
+		}
+		defer server.Close()
+		create = append(create, "--cpus", "2", "--mem", "2048", "--storage", "4", "--overlay", "4",
+			"--mount-socket", socket+":/run/content-cache.sock",
+			"--env", "GOPROXY=http://127.0.0.1:8080/goproxy",
+			"--env", "GOCACHEPROG=/usr/local/bin/content-cache cacheprog --server http://127.0.0.1:8080",
+			"--env", "NPM_CONFIG_REGISTRY=http://127.0.0.1:8080/npm/")
+	} else {
+		create = append(create, "--cpus", "1", "--mem", "512", "--storage", "1", "--overlay", "1")
+	}
 	if github {
 		create = append(create, "--block-private", "--allow-host-pattern", "github.com", "--allow-host-pattern", "dl-cdn.alpinelinux.org")
 	}
@@ -102,8 +118,22 @@ func run(ctx context.Context, dir, job, token string, github bool) (result error
 	}
 	setup = append(setup, []string{"start", "--name", "base", "--branchable"})
 	if github {
-		setup = append(setup, []string{"exec", "--name", "base", "--", "apk", "add", "--no-cache", "git", "go"})
+		install := []string{"exec", "--name", "base", "--", "apk", "add", "--no-cache", "git", "go"}
+		if cachePort != 0 {
+			install = append(install, "bash", "build-base", "coreutils", "nodejs", "npm", "socat")
+		}
+		setup = append(setup, install)
 		setup = append(setup, []string{"exec", "--name", "base", "--", "git", "config", "--system", "url.https://github.com/.insteadOf", "git@github.com:"})
+	}
+	if cachePort != 0 {
+		setup = append(setup,
+			[]string{"cp", "--mode", "755", filepath.Join(dir, "content-cache"), "base:/usr/local/bin/content-cache"},
+			[]string{"exec", "--name", "base", "--detach", "--", "socat", "TCP4-LISTEN:8080,bind=127.0.0.1,reuseaddr,fork", "UNIX-CONNECT:/run/content-cache.sock"},
+			[]string{"exec", "--name", "base", "--", "sh", "-ec", `for i in 1 2 3 4 5; do
+  wget -T 2 -qO /dev/null http://127.0.0.1:8080/health && exit 0
+  sleep 0.2
+done
+echo 'content-cache unavailable' >&2; exit 1`})
 	}
 	setup = append(setup, []string{"cp", "--mode", "755", agent, "base:/usr/local/bin/buildkite-agent"})
 	for _, args := range setup {
@@ -133,7 +163,7 @@ func run(ctx context.Context, dir, job, token string, github bool) (result error
 		return check(ctx, 1)
 	}
 	for _, status := range []int{0, 42} {
-		if err := smokeJob(launch, status, github); err != nil {
+		if err := smokeJob(launch, status, github, cachePort != 0); err != nil {
 			return err
 		}
 		if err := check(ctx, 1); err != nil {

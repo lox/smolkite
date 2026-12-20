@@ -12,4 +12,5 @@ steps:
       - bash scripts/runtime
       - bin/smolkite --smoke
       - bin/smolkite --smoke --github
+      - bash scripts/smoke-cache
     timeout_in_minutes: 20

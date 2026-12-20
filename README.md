@@ -1,14 +1,15 @@
 # Smolkite
 
 Run a Buildkite job in a disposable Linux amd64 microVM. Smolkite boots a
-1 vCPU, 512 MiB [SmolVM](https://github.com/smol-machines/smolvm) parent and
+[SmolVM](https://github.com/smol-machines/smolvm) parent for the invocation and
 copies the same agent binary used by the host into it. The
 [experimental Buildkite executor](https://github.com/buildkite/agent/pull/4843)
 branches the parent for each job and streams output back to the host agent.
 
 By default, guests run command-only jobs offline. Pass `--github` for public
-GitHub checkout over HTTPS. Neither mode mounts host directories. Use only
-trusted jobs: an allowed host can receive data from the job.
+GitHub checkout over HTTPS. Add `--cache-port` to reuse Go builds and Go and
+npm downloads across disposable jobs. Use only trusted jobs: an allowed host
+can receive data from the job.
 
 ## Try it without a Buildkite account
 
@@ -21,7 +22,7 @@ bash scripts/runtime
 bin/smolkite --smoke
 ```
 
-The build pins the agent commit. The runtime script checks the SHA-256 of the
+The build pins the agent and content-cache commits. The runtime script checks the SHA-256 of the
 SmolVM 1.42.0 release before extracting it into `bin/runtime`. Both steps need
 internet access. The default smoke test only needs loopback.
 
@@ -38,6 +39,44 @@ and `dl-cdn.alpinelinux.org`. It installs Alpine's Git and Go in the parent
 before branching. Both jobs check out a pinned revision of `golang/example`,
 verify HEAD, test and build `hello`, check its output and require DNS to
 resolve `github.com` but not `example.com`.
+
+## Reuse Go and npm caches
+
+Run `bash scripts/smoke-cache` after building the binaries and installing the
+runtime. It starts a disposable [content-cache](https://github.com/buildkite/content-cache)
+on host loopback port 18133, runs two GitHub jobs with the Go race detector,
+and checks the server's metrics for build, module ZIP and npm tarball hits.
+
+For real jobs, run the packaged server separately on a dedicated worker.
+Choose **a different port and storage directory for each project and trust
+level**. Only the operator should choose the port for a job. For example:
+
+```sh
+bin/content-cache serve --listen 127.0.0.1:18131 --storage /var/cache/smolkite/quince-main
+```
+
+In another terminal, use the scheduled job credentials described below:
+
+```sh
+bin/smolkite --github --cache-port 18131 --job "$JOB_ID" --token-file /run/credentials/agent-token
+```
+
+The guest gets `GOPROXY`, `GOCACHEPROG` and `NPM_CONFIG_REGISTRY` pointing
+at a guest-local relay. Smolkite forwards only health, Go module and checksum,
+npm and Go build-cache requests through a private Unix socket. No host cache
+directory is mounted. The server keeps its data after the VM exits. A failed
+relay health check stops setup before the agent acquires a job.
+
+The build cache accepts writes. Every job on the same port can read and replace
+compiled objects. Never use a trusted main cache for pull requests. The server
+also trusts local host processes. Use a dedicated server without upstream
+credentials and only public dependencies. Keep `go.sum` and npm lockfiles in Git.
+
+Cache mode uses 2 vCPUs and 2 GiB RAM instead of 1 vCPU and 512 MiB. Each
+invocation installs Alpine's Go, Node, npm, C build tools, Bash, coreutils and
+socat. This does not install project-specific toolchains or restore Buildkite
+cache archives. Use `go test -count=1 -race ./...` to rerun tests while reusing
+compiled packages.
 
 ## Run one scheduled job
 
@@ -66,8 +105,8 @@ For a public GitHub pipeline, add `--github` to that command, set
 `BUILDKITE_BOOTSTRAP_PHASES: checkout,command` and use a command such as
 `git rev-parse HEAD`. Git rewrites `git@github.com:owner/repo.git` to HTTPS.
 No SSH keys or private repository credentials are needed. Submodules are
-disabled. Use vendored or standard-library dependencies compatible with
-Alpine's Go version. Module proxies, toolchain downloads and artifact uploads
+disabled. Without `--cache-port`, use vendored or standard-library dependencies
+compatible with Alpine's Go version. Direct registry access and artifact uploads
 are outside the allowlist.
 
 The agent acquires that job and disconnects. The host needs Buildkite HTTPS
@@ -79,7 +118,7 @@ and runtime around the whole process tree. On a forced kill, inspect the
 
 On hosted Linux amd64, run `buildkite-agent pipeline upload .buildkite/pipeline.yml`.
 It checks formatting, runs `go vet ./...` and `go test -race ./...`, validates
-the KVM pipeline and packages both binaries as `bin/smolkite-linux-amd64.tar.gz`.
+the KVM pipeline and packages all three binaries as `bin/smolkite-linux-amd64.tar.gz`.
 Extract the archive into `bin/` instead of running `scripts/build` if using CI artifacts.
 
 Run `buildkite-agent pipeline upload .buildkite/kvm.yml` separately from a

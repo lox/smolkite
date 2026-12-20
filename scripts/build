@@ -3,14 +3,20 @@ set -euo pipefail
 
 # Until buildkite/agent#4843 ships, build the host and guest from the same commit.
 agent=518f4a4cc05cf3de48f75346e015190b9dcd77d8
+cache=57160168deb742931bb2c722fce4842191e0e451
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
-git init -q "$tmp"
-git -C "$tmp" fetch -q --depth=1 https://github.com/buildkite/agent.git "$agent"
-git -C "$tmp" checkout -q --detach "$agent"
+checkout() {
+  git init -q "$tmp/$1"
+  git -C "$tmp/$1" fetch -q --depth=1 "https://github.com/buildkite/$1.git" "$2"
+  git -C "$tmp/$1" checkout -q --detach "$2"
+}
+checkout agent "$agent"
+checkout content-cache "$cache"
 
 mkdir -p bin
 export CGO_ENABLED=0 GOOS=linux GOARCH=amd64
-go -C "$tmp" build -trimpath -ldflags='-s -w' -o "$PWD/bin/buildkite-agent" .
+go -C "$tmp/agent" build -trimpath -ldflags='-s -w' -o "$PWD/bin/buildkite-agent" .
 bin/buildkite-agent --version | grep -F "$agent"
+go -C "$tmp/content-cache" build -trimpath -ldflags='-s -w' -o "$PWD/bin/content-cache" ./cmd/content-cache
 go build -trimpath -ldflags='-s -w' -o bin/smolkite .
