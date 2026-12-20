@@ -1,0 +1,27 @@
+[Unit]
+Description=Smolkite OVH Buildkite worker
+After=network-online.target
+Wants=network-online.target
+ConditionFileNotEmpty=/etc/smolkite/hosted-ovh.token
+StartLimitIntervalSec=600
+StartLimitBurst=5
+
+[Service]
+DynamicUser=yes
+SupplementaryGroups=kvm
+LoadCredential=agent-token:/etc/smolkite/hosted-ovh.token
+ExecStart=/opt/smolkite/current/bin/smolkite --queue ovh --github --token-file %d/agent-token
+KillMode=mixed
+TimeoutStopSec=17min
+Restart=always
+RestartSec=30s
+PrivateTmp=yes
+ProtectHome=yes
+UMask=0077
+CPUQuota=200%
+MemoryMax=2G
+MemorySwapMax=0
+TasksMax=512
+
+[Install]
+WantedBy=multi-user.target

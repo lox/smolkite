@@ -82,6 +82,26 @@ socat. This does not install project-specific toolchains or restore Buildkite
 cache archives. Use `go test -count=1 -race ./...` to rerun tests while reusing
 compiled packages.
 
+## Run a persistent worker
+
+Use a registration token scoped to one self-hosted queue and the worker's
+egress addresses. Only route trusted jobs to that queue.
+
+```sh
+bin/smolkite --queue ovh --github --token-file /run/credentials/agent-token
+```
+
+One agent polls the queue and runs one job at a time. It keeps the parent
+warm and branches a fresh guest for each job. Send SIGTERM to Smolkite
+alone to drain the active job before cleanup. Allow the supervisor enough
+time for the longest job plus cleanup. See `scripts/smolkite.service` for a
+systemd example. Adjust the install path and queue before enabling it.
+
+Use `BUILDKITE_BOOTSTRAP_PHASES: checkout,command` for public GitHub jobs
+with resolved commits. The guest cannot reach Buildkite for metadata calls.
+Use `command` alone for jobs without checkout. Persistent workers reject
+`--cache-port` because jobs from different projects can share a queue.
+
 ## Run one scheduled job
 
 Use a trusted, manual pipeline in a separate cluster. Start with this step:

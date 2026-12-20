@@ -17,6 +17,7 @@ func TestJobLifecycle(t *testing.T) {
 		{"agent", "agent", "create update start cp agent delete ls", false},
 		{"leak", "leak", "create update start cp agent ls delete ls", false},
 		{"github", "", "create start exec exec cp agent ls delete ls", true},
+		{"worker", "", "create start exec exec cp agent ls delete ls", true},
 		{"packages", "exec", "create start exec delete ls", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -37,7 +38,13 @@ if [ "$op" = 'FAIL' ]; then exit 23; fi
 case "$op" in
 update) test "$5" = --no-net ;;
 agent)
-  case " $* " in *' --acquire-job demo '*' --token file://TOKEN '*) ;; *) exit 4;; esac
+  case " $* " in *' --token file://TOKEN '*) ;; *) exit 4;; esac
+  if [ 'MODE' = worker ]; then
+    case " $* " in *--acquire-job*|*--reflect-exit-status*|*default*) exit 6;; esac
+    case " $* " in *' --queue ovh '*) ;; *) exit 7;; esac
+  else
+    case " $* " in *' --acquire-job demo --reflect-exit-status '*) ;; *) exit 8;; esac
+  fi
   if [ -n 'POLICY' ]; then
     case " $* " in *' --no-pty --no-git-submodules --no-ssh-keyscan '*) ;; *) exit 5;; esac
   fi ;;
@@ -59,7 +66,7 @@ esac
 			if tc.github {
 				policy = " --block-private --allow-host-pattern github.com --allow-host-pattern dl-cdn.alpinelinux.org"
 			}
-			script = strings.NewReplacer("LOG", log, "FAIL", tc.fail, "POLICY", policy, "file://TOKEN", "file://"+token).Replace(script)
+			script = strings.NewReplacer("LOG", log, "FAIL", tc.fail, "MODE", tc.name, "POLICY", policy, "file://TOKEN", "file://"+token).Replace(script)
 			if err := os.Mkdir(filepath.Join(dir, "runtime"), 0700); err != nil {
 				t.Fatal(err)
 			}
@@ -68,7 +75,11 @@ esac
 					t.Fatal(err)
 				}
 			}
-			err := run(t.Context(), dir, "demo", token, tc.github, 0)
+			job, queue := "demo", ""
+			if tc.name == "worker" {
+				job, queue = "", "ovh"
+			}
+			err := run(t.Context(), dir, job, queue, token, tc.github, 0)
 			if (err != nil) != (tc.fail != "") {
 				t.Fatalf("unexpected error: %v", err)
 			}

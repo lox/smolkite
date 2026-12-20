@@ -20,10 +20,13 @@ func main() {
 	github := flag.Bool("github", false, "install Git and Go and allow guest access to github.com and dl-cdn.alpinelinux.org")
 	cachePort := flag.Int("cache-port", 0, "host loopback port of a dedicated content-cache server (requires --github)")
 	job := flag.String("job", "", "acquire only this Buildkite job ID on the default queue")
+	queue := flag.String("queue", "", "run one persistent worker on this queue (without a shared cache)")
 	token := flag.String("token-file", "", "absolute path to a Buildkite registration token")
 	flag.Parse()
-	local := *smoke && *job == "" && *token == ""
-	live := !*smoke && *job != "" && filepath.IsAbs(*token)
+	local := *smoke && *job == "" && *queue == "" && *token == ""
+	single := *job != "" && *queue == ""
+	worker := *queue != "" && *job == "" && *cachePort == 0
+	live := !*smoke && (single || worker) && filepath.IsAbs(*token)
 	if flag.NArg() != 0 || !(local || live) || *cachePort < 0 || *cachePort > 65535 || (*cachePort != 0 && !*github) {
 		flag.Usage()
 		os.Exit(2)
@@ -31,7 +34,7 @@ func main() {
 	exe, err := os.Executable()
 	if err == nil {
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-		err = run(ctx, filepath.Dir(exe), *job, *token, *github, *cachePort)
+		err = run(ctx, filepath.Dir(exe), *job, *queue, *token, *github, *cachePort)
 		stop()
 	}
 	if err != nil {
@@ -44,7 +47,7 @@ func main() {
 	}
 }
 
-func run(ctx context.Context, dir, job, token string, github bool, cachePort int) (result error) {
+func run(ctx context.Context, dir, job, queue, token string, github bool, cachePort int) (result error) {
 	// A fresh HOME keeps both the executor and the parent in a private VM store.
 	home, err := os.MkdirTemp("", "smolkite-")
 	if err != nil {
@@ -143,9 +146,14 @@ echo 'content-cache unavailable' >&2; exit 1`})
 	}
 	launch := func(id string, extra ...string) error {
 		args := []string{
-			"start", "--acquire-job", id, "--reflect-exit-status", "--tags", "queue=default",
+			"start",
 			"--build-path", "/tmp/builds", "--shell", "/bin/sh -ec", "--sockets-path", filepath.Join(home, "s"),
 			"--experiment", "smolvm-executor", "--executor", "smolvm", "--executor-smolvm-parent", "base",
+		}
+		if queue != "" {
+			args = append(args, "--queue", queue)
+		} else {
+			args = append(args, "--acquire-job", id, "--reflect-exit-status", "--tags", "queue=default")
 		}
 		if github {
 			args = append(args, "--no-pty", "--no-git-submodules", "--no-ssh-keyscan")
@@ -153,11 +161,18 @@ echo 'content-cache unavailable' >&2; exit 1`})
 		cmd := command(ctx, agent, append(args, extra...)...)
 		cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGTERM) }
 		cmd.WaitDelay = 15 * time.Second
+		if queue != "" {
+			// SIGTERM drains the current job before the parent can be removed.
+			cmd.WaitDelay = 0
+		}
 		cmd.Stdout = os.Stdout
 		return cmd.Run()
 	}
-	if job != "" {
+	if token != "" {
 		if err := launch(job, "--token", "file://"+token); err != nil {
+			if queue != "" && errors.Is(err, context.Canceled) {
+				return nil // The agent drained and exited successfully on SIGTERM.
+			}
 			return err
 		}
 		return check(ctx, 1)
