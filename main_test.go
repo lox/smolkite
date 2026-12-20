@@ -8,13 +8,18 @@ import (
 )
 
 func TestJobLifecycle(t *testing.T) {
-	for _, tc := range []struct{ fail, calls string }{
-		{"", "create update start cp agent ls delete ls"},
-		{"start", "create update start delete ls"},
-		{"agent", "create update start cp agent delete ls"},
-		{"leak", "create update start cp agent ls delete ls"},
+	for _, tc := range []struct {
+		name, fail, calls string
+		github            bool
+	}{
+		{"offline", "", "create update start cp agent ls delete ls", false},
+		{"start", "start", "create update start delete ls", false},
+		{"agent", "agent", "create update start cp agent delete ls", false},
+		{"leak", "leak", "create update start cp agent ls delete ls", false},
+		{"github", "", "create start exec exec cp agent ls delete ls", true},
+		{"packages", "exec", "create start exec delete ls", true},
 	} {
-		t.Run("fail_"+tc.fail, func(t *testing.T) {
+		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
 			log := filepath.Join(dir, "calls")
 			token := filepath.Join(dir, "token")
@@ -31,13 +36,30 @@ echo "$op" >> 'LOG'
 if [ "$op" = 'FAIL' ]; then exit 23; fi
 case "$op" in
 update) test "$5" = --no-net ;;
-agent) case " $* " in *' --acquire-job demo '*' --token file://TOKEN '*) ;; *) exit 4;; esac ;;
-create) touch "$HOME/parent" ;;
+agent)
+  case " $* " in *' --acquire-job demo '*' --token file://TOKEN '*) ;; *) exit 4;; esac
+  if [ -n 'POLICY' ]; then
+    case " $* " in *' --no-pty --no-git-submodules --no-ssh-keyscan '*) ;; *) exit 5;; esac
+  fi ;;
+create)
+  test "$*" = 'machine create --name base --cpus 1 --mem 512 --storage 1 --overlay 1POLICY'
+  touch "$HOME/parent" ;;
+exec)
+  if [ -f "$HOME/packages" ]; then
+    test "$*" = 'machine exec --name base -- git config --system url.https://github.com/.insteadOf git@github.com:'
+  else
+    test "$*" = 'machine exec --name base -- apk add --no-cache git go'
+    touch "$HOME/packages"
+  fi ;;
 delete) rm "$HOME/parent" ;;
 ls) if [ ! -f "$HOME/parent" ]; then echo '[]'; elif [ 'FAIL' = leak ]; then echo '[{"name":"base"},{"name":"child"}]'; else echo '[{"name":"base"}]'; fi ;;
 esac
 `
-			script = strings.NewReplacer("LOG", log, "FAIL", tc.fail, "file://TOKEN", "file://"+token).Replace(script)
+			policy := ""
+			if tc.github {
+				policy = " --block-private --allow-host-pattern github.com --allow-host-pattern dl-cdn.alpinelinux.org"
+			}
+			script = strings.NewReplacer("LOG", log, "FAIL", tc.fail, "POLICY", policy, "file://TOKEN", "file://"+token).Replace(script)
 			if err := os.Mkdir(filepath.Join(dir, "runtime"), 0700); err != nil {
 				t.Fatal(err)
 			}
@@ -46,7 +68,7 @@ esac
 					t.Fatal(err)
 				}
 			}
-			err := run(t.Context(), dir, "demo", token)
+			err := run(t.Context(), dir, "demo", token, tc.github)
 			if (err != nil) != (tc.fail != "") {
 				t.Fatalf("unexpected error: %v", err)
 			}

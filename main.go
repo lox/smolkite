@@ -1,4 +1,4 @@
-// Command smolkite runs command-only Buildkite jobs in disposable SmolVM branches.
+// Command smolkite runs Buildkite jobs in disposable SmolVM branches.
 package main
 
 import (
@@ -16,20 +16,21 @@ import (
 )
 
 func main() {
-	smoke := flag.Bool("smoke", false, "run two offline jobs against a loopback API")
+	smoke := flag.Bool("smoke", false, "run test jobs against a loopback API")
+	github := flag.Bool("github", false, "install Git and Go and allow guest access to github.com and dl-cdn.alpinelinux.org")
 	job := flag.String("job", "", "acquire only this Buildkite job ID on the default queue")
 	token := flag.String("token-file", "", "absolute path to a Buildkite registration token")
 	flag.Parse()
-	offline := *smoke && *job == "" && *token == ""
+	local := *smoke && *job == "" && *token == ""
 	live := !*smoke && *job != "" && filepath.IsAbs(*token)
-	if flag.NArg() != 0 || !(offline || live) {
+	if flag.NArg() != 0 || !(local || live) {
 		flag.Usage()
 		os.Exit(2)
 	}
 	exe, err := os.Executable()
 	if err == nil {
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-		err = run(ctx, filepath.Dir(exe), *job, *token)
+		err = run(ctx, filepath.Dir(exe), *job, *token, *github)
 		stop()
 	}
 	if err != nil {
@@ -42,7 +43,7 @@ func main() {
 	}
 }
 
-func run(ctx context.Context, dir, job, token string) (result error) {
+func run(ctx context.Context, dir, job, token string, github bool) (result error) {
 	// A fresh HOME keeps both the executor and the parent in a private VM store.
 	home, err := os.MkdirTemp("", "smolkite-")
 	if err != nil {
@@ -75,7 +76,11 @@ func run(ctx context.Context, dir, job, token string) (result error) {
 		}
 		return nil
 	}
-	if err := machine(ctx, "create", "--name", "base", "--cpus", "1", "--mem", "512", "--storage", "1", "--overlay", "1").Run(); err != nil {
+	create := []string{"create", "--name", "base", "--cpus", "1", "--mem", "512", "--storage", "1", "--overlay", "1"}
+	if github {
+		create = append(create, "--block-private", "--allow-host-pattern", "github.com", "--allow-host-pattern", "dl-cdn.alpinelinux.org")
+	}
+	if err := machine(ctx, create...).Run(); err != nil {
 		return errors.Join(fmt.Errorf("create parent: %w", err), os.RemoveAll(home))
 	}
 	defer func() {
@@ -91,11 +96,17 @@ func run(ctx context.Context, dir, job, token string) (result error) {
 		}
 		result = errors.Join(result, os.RemoveAll(home))
 	}()
-	for _, args := range [][]string{
-		{"update", "--name", "base", "--no-net"},
-		{"start", "--name", "base", "--branchable"},
-		{"cp", "--mode", "755", agent, "base:/usr/local/bin/buildkite-agent"},
-	} {
+	var setup [][]string
+	if !github {
+		setup = append(setup, []string{"update", "--name", "base", "--no-net"})
+	}
+	setup = append(setup, []string{"start", "--name", "base", "--branchable"})
+	if github {
+		setup = append(setup, []string{"exec", "--name", "base", "--", "apk", "add", "--no-cache", "git", "go"})
+		setup = append(setup, []string{"exec", "--name", "base", "--", "git", "config", "--system", "url.https://github.com/.insteadOf", "git@github.com:"})
+	}
+	setup = append(setup, []string{"cp", "--mode", "755", agent, "base:/usr/local/bin/buildkite-agent"})
+	for _, args := range setup {
 		if err := machine(ctx, args...).Run(); err != nil {
 			return fmt.Errorf("machine %s: %w", args[0], err)
 		}
@@ -105,6 +116,9 @@ func run(ctx context.Context, dir, job, token string) (result error) {
 			"start", "--acquire-job", id, "--reflect-exit-status", "--tags", "queue=default",
 			"--build-path", "/tmp/builds", "--shell", "/bin/sh -ec", "--sockets-path", filepath.Join(home, "s"),
 			"--experiment", "smolvm-executor", "--executor", "smolvm", "--executor-smolvm-parent", "base",
+		}
+		if github {
+			args = append(args, "--no-pty", "--no-git-submodules", "--no-ssh-keyscan")
 		}
 		cmd := command(ctx, agent, append(args, extra...)...)
 		cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGTERM) }
@@ -119,7 +133,7 @@ func run(ctx context.Context, dir, job, token string) (result error) {
 		return check(ctx, 1)
 	}
 	for _, status := range []int{0, 42} {
-		if err := smokeJob(launch, status); err != nil {
+		if err := smokeJob(launch, status, github); err != nil {
 			return err
 		}
 		if err := check(ctx, 1); err != nil {

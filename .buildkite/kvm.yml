@@ -11,4 +11,5 @@ steps:
       - bash scripts/build
       - bash scripts/runtime
       - bin/smolkite --smoke
+      - bin/smolkite --smoke --github
     timeout_in_minutes: 20

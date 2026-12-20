@@ -17,7 +17,7 @@ import (
 )
 
 // The loopback API exercises the real agent CLI without a Buildkite account.
-func smokeJob(launch func(string, ...string) error, want int) error {
+func smokeJob(launch func(string, ...string) error, want int, github bool) error {
 	id := rand.Text()
 	command := fmt.Sprintf(`set -eu
 test ! -e /tmp/smolkite-marker
@@ -37,6 +37,25 @@ exit %d`, want, want)
 		"BUILDKITE_AGENT_NAME":        "smoke",
 		"BUILDKITE_ORGANIZATION_SLUG": "demo",
 		"BUILDKITE_PIPELINE_SLUG":     "smoke",
+	}
+	if github {
+		env["BUILDKITE_BOOTSTRAP_PHASES"] = "checkout,command"
+		env["BUILDKITE_REPO"] = "git@github.com:golang/example.git"
+		env["BUILDKITE_BRANCH"] = "master"
+		env["BUILDKITE_COMMIT"] = "7f05d217867b2af52b0a28c6d1c91df97e1b5b39"
+		env["BUILDKITE_COMMAND"] = `set -eu
+test "$(git rev-parse HEAD)" = "$BUILDKITE_COMMIT"
+cd hello
+export GOMAXPROCS=1 GOTOOLCHAIN=local GOPROXY=off
+go test ./...
+go build -o /tmp/hello .
+test "$(/tmp/hello Smolkite)" = 'Hello, Smolkite!'
+nslookup github.com
+if nslookup example.com; then
+  echo 'unexpected DNS access to example.com' >&2
+  exit 1
+fi
+` + command
 	}
 	var mu sync.Mutex
 	var logs bytes.Buffer
