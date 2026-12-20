@@ -43,6 +43,8 @@ exit %d`, want, want)
 		env["BUILDKITE_REPO"] = "git@github.com:golang/example.git"
 		env["BUILDKITE_BRANCH"] = "master"
 		env["BUILDKITE_COMMIT"] = "7f05d217867b2af52b0a28c6d1c91df97e1b5b39"
+		// The pinned commit needs no metadata upload to the host-only smoke API.
+		env["BUILDKITE_COMMIT_RESOLVED"] = "true"
 		prepare := "export GOPROXY=off"
 		if cached {
 			prepare = `test -n "$GOCACHEPROG"
