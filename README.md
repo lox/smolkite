@@ -52,8 +52,12 @@ Choose **a different port and storage directory for each project and trust
 level**. Only the operator should choose the port for a job. For example:
 
 ```sh
-bin/content-cache serve --listen 127.0.0.1:18131 --storage /var/cache/smolkite/quince-main
+bin/content-cache serve --listen 127.0.0.1:18131 --public-base-url http://127.0.0.1:8080 \
+  --storage /var/cache/smolkite/quince-main
 ```
+
+Keep `--public-base-url` pointed at the guest relay on port 8080. Otherwise npm
+receives tarball URLs with the host port, which it cannot reach inside the VM.
 
 In another terminal, use the scheduled job credentials described below:
 

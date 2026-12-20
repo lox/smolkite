@@ -9,6 +9,7 @@ if (echo >/dev/tcp/127.0.0.1/$port) 2>/dev/null; then
 fi
 store=$(mktemp -d)
 env -i HOME="$store" PATH="$PATH" bin/content-cache serve --listen "127.0.0.1:$port" \
+  --public-base-url http://127.0.0.1:8080 \
   --metrics-prometheus --storage "$store" --log-level warn &
 pid=$!
 cleanup() {
