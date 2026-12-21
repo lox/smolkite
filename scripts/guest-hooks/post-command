@@ -1,0 +1,4 @@
+#!/bin/sh
+if [ "${BUILDKITE_COMMAND_EXIT_STATUS:-1}" = 0 ]; then
+  garage-cache save
+fi

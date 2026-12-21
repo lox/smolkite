@@ -12,12 +12,4 @@ steps:
       GOTOOLCHAIN: local
       GOMAXPROCS: '4'
       GOCACHE: /tmp/objects
-    command: |
-      set -eu
-      git rev-parse HEAD
-      mise trust mise.toml
-      mise exec go node -- go version
-      mise exec go node -- node --version
-      garage-cache restore
-      mise exec go node -- .buildkite/check
-      garage-cache save
+    command: mise exec go node -- .buildkite/check

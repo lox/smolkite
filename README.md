@@ -102,21 +102,65 @@ with resolved commits. Persistent cache workers also allow the guest to reach
 `agent-edge.buildkite.com` and `agent.buildkite.com` for registry calls.
 Use `command` alone for jobs without checkout.
 
-For the systemd example, run `bash scripts/guest-tools` in the release
-directory first, configure Garage as below and install all three
-`scripts/smolkite*.service` units. The
-worker starts `smolkite-downloads.service` on loopback port 18134. With
-`--queue` and `--cache-port`, guests can fetch public Go modules and npm
-packages. Compiled objects are opt-in. Install `scripts/hooks/pre-bootstrap`
-as an executable on the host with Python 3.8+ and keep the worker at one
-job at a time. The hook clears the previous job's grant, then checks the
-agent's job JSON against the allowed pipeline ID, repository and branch.
-Only the Quince trial on main (no PRs or tags) currently qualifies. The
-relay checks the job ID and prefixes Go action IDs with the pipeline ID.
-Keep the cache server on trusted host loopback, separate from single-job
-servers that allow unscoped writes. Use only trusted pipelines on this queue.
+The systemd example opts into `--public-network` for trusted builds. This
+replaces the hostname list with SmolVM's `--block-private`: guests can
+reach public endpoints, but not private networks, metadata or host addresses.
+Use only reviewed code and trusted build initiators. Anything the guest can
+read can leave via the internet. Without the flag, mise runs offline.
 
-### Store Go archives in Garage
+For the systemd example, keep `scripts/` alongside `bin/` in the release,
+run `bash scripts/guest-tools`, configure Garage below and install all three
+`scripts/smolkite*.service` units. The worker starts a shared public Go and
+npm download cache on host loopback port 18134. Keep it separate from
+single-job servers that permit unscoped writes.
+
+### Configure a repository
+
+On a persistent cache worker, both repository files are optional. A normal
+Buildkite command works without either. To put tools on the command's PATH
+and run setup in the guest, add `.buildkite/smolkite.yml`:
+
+```yaml
+mise: [go, node]
+setup: |
+  go version
+  npm ci --ignore-scripts
+```
+
+`mise` takes tool names from the project's mise config or explicit versions
+like `go@1.26.8`. The parent preinstalls Go 1.26.8, Node 22.20.0 (musl)
+and mise 2026.12.3. Other versions need public network access and Alpine
+support. `setup` runs once per job with `/bin/sh -ec` before the command.
+Files persist for the command; shell exports do not. Unknown keys and setup
+errors fail the job. Neither field configures the host.
+
+To check the hooks in a disposable guest, copy `scripts/test-guest` into it
+and run `sh test-guest "$BUILDKITE_HOOKS_PATH"`. It uses the real agent
+bootstrap with local fixtures and no registry credentials.
+
+For archives, use Buildkite's `.buildkite/cache.yml` or `.buildkite/cache.yaml`.
+For example, with `GOCACHE=/tmp/objects` and a checked-in `mise.toml`:
+
+```yaml
+caches:
+  - name: go
+    cache_key:
+      - go-linux-amd64-v1
+      - { checksum: mise.toml, fallback_limit: true }
+      - { env: BUILDKITE_COMMIT }
+    target_paths: [/tmp/objects]
+  - name: mise
+    cache_key: [mise-linux-amd64-v1, { checksum: mise.toml }]
+    target_paths: [/tmp/mise-cache]
+```
+
+The guest hooks restore before tool installation and save after a successful
+command. Do not also invoke `garage-cache` in the pipeline. Cache only
+job-private paths, never credentials. The optional mise download cache saves
+bandwidth, but mise can still contact upstream to revalidate a download.
+`/opt/mise` contains the preinstalled tools and must not be replaced.
+
+### Store Buildkite archives in Garage
 
 The OVH worker uses four vCPUs, 2 GiB guest RAM and an 8 GiB overlay. The
 worker and its guests share a 4 GiB systemd limit. Garage runs separately.
@@ -124,27 +168,28 @@ Install Garage v2.6.0 at `/opt/smolkite/garage`. Use a root-only
 `/etc/smolkite/garage.toml` with a fresh RPC secret, single-node replication,
 SQLite and `meta` and `data` under `/var/lib/smolkite-garage`. Bind S3 to
 `127.0.0.1:19392` in region `garage` and RPC to `127.0.0.1:19393`.
-Start Garage, assign and apply the node layout, then create `smolkite-quince`.
+Start Garage, assign and apply the node layout, then create `smolkite-cache`.
 Limit it to 8 GiB and 10,000 objects, expire objects after three days and
 abort incomplete uploads after one day. Give a dedicated key read/write
 access only to this bucket. Put its `AccessKeyID` and `SecretAccessKey` in
 `/etc/smolkite/garage.json` as a root-only JSON object.
 
-Use an agent-managed Buildkite registry named `ovh-garage` with pipeline
-and branch scopes and main fallback. Use `.buildkite/quince-ovh.yml` as
-the inline configuration of the manual Quince pipeline. Only trusted
-operators should trigger it with reviewed main SHAs. The hook checks the
-branch label, not commit ancestry. The guest uses placeholder credentials;
-the host signs object requests for the granted job. A grant allows access
-to the whole project's cache, not just the current commit.
+Use an agent-managed registry named `ovh-garage` with pipeline and branch
+scopes. Match its fallback to the pipeline's default branch. The host signs
+requests under the pipeline UUID and a hash of the branch from the agent's
+job JSON. Reads may fall back to that pipeline's default branch; writes stay
+on the current branch. PRs and tags get no archive or compiled-object grant.
+The worker trusts Buildkite's branch label, not commit ancestry. Restrict
+manual builds to trusted operators. Each executor needs its own Smolkite
+process, private socket and HOME. Never share a socket across workers.
 
-`garage-cache restore` repopulates `/tmp/objects` before checks. A new
-commit can reuse an earlier archive if `mise.toml` matches. Only successful
-checks reach `garage-cache save`. A miss builds from scratch. Go and npm
-downloads still use content-cache.
+When upgrading the original Quince worker, provision the shared bucket and
+its key first. Add the Go cache entry above to Quince and use the updated
+`.buildkite/quince-ovh.yml` inline step. Expect a cold first build. Leave
+the old bucket and key intact for rollback. The quota now covers all projects.
 
 To use content-cache for compiled packages **instead** of Garage, omit
-both archive commands and set the following before invoking Go:
+the Go archive entry and set the following before invoking Go:
 
 ```sh
 export GOCACHEPROG="/usr/local/bin/content-cache cacheprog --server http://127.0.0.1:8080/jobs/$BUILDKITE_JOB_ID"
@@ -152,12 +197,6 @@ export GOCACHEPROG="/usr/local/bin/content-cache cacheprog --server http://127.0
 
 Escape `$` as `$$` when uploading the command via `pipeline upload`. Keep
 `-count=1` to rerun tests even when the compiler finds a cached package.
-
-The parent unpacks `bin/guest-tools.tar.gz` once at startup. It includes
-mise 2026.12.3, Go 1.26.8 and Node 22.20.0 (the unofficial musl build).
-Run `mise exec go node -- .buildkite/check` in a trusted checkout with
-`MISE_TRUSTED_CONFIG_PATHS` set to the checkout directory. The worker sets
-`MISE_DATA_DIR=/opt/mise` and `MISE_OFFLINE=1` in the guest.
 
 ## Run one scheduled job
 

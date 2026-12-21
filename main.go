@@ -18,6 +18,7 @@ import (
 func main() {
 	smoke := flag.Bool("smoke", false, "run test jobs against a loopback API")
 	github := flag.Bool("github", false, "install Git and Go and allow guest access to github.com and dl-cdn.alpinelinux.org")
+	public := flag.Bool("public-network", false, "allow public internet on a trusted queue, still blocking private and host addresses")
 	cachePort := flag.Int("cache-port", 0, "host loopback port of a dedicated content-cache server (requires --github)")
 	job := flag.String("job", "", "acquire only this Buildkite job ID on the default queue")
 	queue := flag.String("queue", "", "run one persistent worker on this queue")
@@ -27,14 +28,14 @@ func main() {
 	single := *job != "" && *queue == ""
 	worker := *queue != "" && *job == ""
 	live := !*smoke && (single || worker) && filepath.IsAbs(*token)
-	if flag.NArg() != 0 || !(local || live) || *cachePort < 0 || *cachePort > 65535 || (*cachePort != 0 && !*github) {
+	if flag.NArg() != 0 || !(local || live) || *cachePort < 0 || *cachePort > 65535 || (*cachePort != 0 && !*github) || (*public && (!worker || !*github)) {
 		flag.Usage()
 		os.Exit(2)
 	}
 	exe, err := os.Executable()
 	if err == nil {
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-		err = run(ctx, filepath.Dir(exe), *job, *queue, *token, *github, *cachePort)
+		err = run(ctx, filepath.Dir(exe), *job, *queue, *token, *github, *public, *cachePort)
 		stop()
 	}
 	if err != nil {
@@ -47,7 +48,7 @@ func main() {
 	}
 }
 
-func run(ctx context.Context, dir, job, queue, token string, github bool, cachePort int) (result error) {
+func run(ctx context.Context, dir, job, queue, token string, github, public bool, cachePort int) (result error) {
 	// A fresh HOME keeps both the executor and the parent in a private VM store.
 	home, err := os.MkdirTemp("", "smolkite-")
 	if err != nil {
@@ -55,6 +56,8 @@ func run(ctx context.Context, dir, job, queue, token string, github bool, cacheP
 	}
 	runtime := filepath.Join(dir, "runtime")
 	agent := filepath.Join(dir, "buildkite-agent")
+	scripts := filepath.Join(dir, "..", "scripts")
+	hooks := filepath.Join(scripts, "hooks")
 	command := func(ctx context.Context, path string, args ...string) *exec.Cmd {
 		cmd := exec.CommandContext(ctx, path, args...)
 		cmd.Dir = home
@@ -91,7 +94,9 @@ func run(ctx context.Context, dir, job, queue, token string, github bool, cacheP
 		cpus, overlay := "2", "4"
 		if queue != "" {
 			cpus, overlay = "4", "8"
-			create = append(create, "--allow-host-pattern", "agent-edge.buildkite.com", "--allow-host-pattern", "agent.buildkite.com")
+			if !public {
+				create = append(create, "--allow-host-pattern", "agent-edge.buildkite.com", "--allow-host-pattern", "agent.buildkite.com")
+			}
 		}
 		create = append(create, "--cpus", cpus, "--mem", "2048", "--storage", "4", "--overlay", overlay,
 			"--mount-socket", socket+":/run/content-cache.sock",
@@ -100,12 +105,17 @@ func run(ctx context.Context, dir, job, queue, token string, github bool, cacheP
 		if queue == "" {
 			create = append(create, "--env", "GOCACHEPROG=/usr/local/bin/content-cache cacheprog --server http://127.0.0.1:8080")
 		} else {
-			create = append(create, "--env", "MISE_DATA_DIR=/opt/mise", "--env", "MISE_OFFLINE=1")
+			create = append(create, "--env", "MISE_DATA_DIR=/opt/mise", "--env", "MISE_CACHE_DIR=/tmp/mise-cache")
+			if !public {
+				create = append(create, "--env", "MISE_OFFLINE=1")
+			}
 		}
 	} else {
 		create = append(create, "--cpus", "1", "--mem", "512", "--storage", "1", "--overlay", "1")
 	}
-	if github {
+	if public {
+		create = append(create, "--block-private")
+	} else if github {
 		create = append(create, "--block-private", "--allow-host-pattern", "github.com", "--allow-host-pattern", "dl-cdn.alpinelinux.org")
 	}
 	if err := machine(ctx, create...).Run(); err != nil {
@@ -135,7 +145,7 @@ func run(ctx context.Context, dir, job, queue, token string, github bool, cacheP
 		case cachePort == 0:
 			install = append(install, "go")
 		case queue != "":
-			install = append(install, "bash", "build-base", "coreutils", "socat")
+			install = append(install, "bash", "build-base", "coreutils", "socat", "py3-yaml")
 		default:
 			install = append(install, "go", "bash", "build-base", "coreutils", "nodejs", "npm", "socat")
 		}
@@ -145,8 +155,14 @@ func run(ctx context.Context, dir, job, queue, token string, github bool, cacheP
 	if cachePort != 0 {
 		setup = append(setup, []string{"cp", "--mode", "755", filepath.Join(dir, "content-cache"), "base:/usr/local/bin/content-cache"})
 		if queue != "" {
+			// The executor passes the host's absolute BUILDKITE_HOOKS_PATH to
+			// bootstrap. Populate that path in the guest with guest hooks only.
 			setup = append(setup,
-				[]string{"cp", "--mode", "755", filepath.Join(dir, "..", "scripts", "garage-cache"), "base:/usr/local/bin/garage-cache"},
+				[]string{"exec", "--name", "base", "--", "mkdir", "-p", hooks},
+				[]string{"cp", "--mode", "755", filepath.Join(scripts, "guest-hooks/pre-command"), "base:" + hooks + "/pre-command"},
+				[]string{"cp", "--mode", "755", filepath.Join(scripts, "guest-hooks/post-command"), "base:" + hooks + "/post-command"},
+				[]string{"cp", "--mode", "755", filepath.Join(scripts, "guest-setup"), "base:/usr/local/bin/smolkite-setup"},
+				[]string{"cp", "--mode", "755", filepath.Join(scripts, "garage-cache"), "base:/usr/local/bin/garage-cache"},
 				[]string{"cp", filepath.Join(dir, "guest-tools.tar.gz"), "base:/tmp/guest-tools.tar.gz"},
 				[]string{"exec", "--name", "base", "--", "sh", "-ec", "tar xzf /tmp/guest-tools.tar.gz -C / && rm /tmp/guest-tools.tar.gz && mise --version"})
 		}
@@ -173,7 +189,7 @@ echo 'content-cache unavailable' >&2; exit 1`})
 		if queue != "" {
 			args = append(args, "--queue", queue)
 			if cachePort != 0 {
-				args = append(args, "--hooks-path", filepath.Join(dir, "..", "scripts", "hooks"))
+				args = append(args, "--hooks-path", hooks, "--experiment", "post-bootstrap-hook")
 			}
 		} else {
 			args = append(args, "--acquire-job", id, "--reflect-exit-status", "--tags", "queue=default")

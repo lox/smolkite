@@ -1,20 +1,15 @@
 #!/bin/sh
 set -eu
+if [ ! -f .buildkite/cache.yml ] && [ ! -f .buildkite/cache.yaml ]; then
+  exit 0
+fi
+if [ "${BUILDKITE_PULL_REQUEST:-}" != false ] || [ -n "${BUILDKITE_TAG:-}" ]; then
+  exit 0
+fi
 # The SDK needs credentials to construct S3 requests. Only the host signs
 # them with the bucket key, after checking the job grant.
 export AWS_ACCESS_KEY_ID=placeholder AWS_SECRET_ACCESS_KEY=placeholder
 unset AWS_SESSION_TOKEN
 export AWS_EC2_METADATA_DISABLED=true
-export BUILDKITE_AGENT_CACHE_STORE_URL="s3://smolkite-quince?region=garage&endpoint=http://127.0.0.1:8080/jobs/${BUILDKITE_JOB_ID:?}&use_path_style=true&concurrency=2"
-config=$(mktemp)
-trap 'rm -f "$config"' EXIT
-cat > "$config" <<'YAML'
-caches:
-  - name: go
-    cache_key:
-      - go-linux-amd64-v1
-      - { checksum: mise.toml, fallback_limit: true }
-      - { env: BUILDKITE_COMMIT }
-    target_paths: [/tmp/objects]
-YAML
-buildkite-agent cache "$@" --registry ovh-garage --cache-config-file "$config"
+export BUILDKITE_AGENT_CACHE_STORE_URL="s3://smolkite-cache?region=garage&endpoint=http://127.0.0.1:8080/jobs/${BUILDKITE_JOB_ID:?}&use_path_style=true&concurrency=2"
+exec buildkite-agent cache "$@" --registry ovh-garage

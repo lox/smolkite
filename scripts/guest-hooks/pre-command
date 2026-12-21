@@ -1,0 +1,7 @@
+#!/bin/sh
+export MISE_TRUSTED_CONFIG_PATHS="$PWD"
+garage-cache restore || exit $?
+if [ -f .buildkite/smolkite.yml ]; then
+  tool_path=$(smolkite-setup) || exit $?
+  export PATH="${tool_path:+$tool_path:}$PATH"
+fi

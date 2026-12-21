@@ -1,0 +1,33 @@
+#!/usr/bin/python3 -I
+"""Run inside the disposable guest. Only the tool search path goes to stdout."""
+import os
+import subprocess
+import sys
+
+import yaml
+
+path = '.buildkite/smolkite.yml'
+try:
+    with open(path) as f:
+        config = yaml.safe_load(f)
+except yaml.YAMLError as err:
+    sys.exit(f'{path}: {err}')
+if not isinstance(config, dict) or config.keys() - {'mise', 'setup'}:
+    sys.exit(f'{path}: expected a mapping with only mise and setup keys')
+tools = config.get('mise', [])
+setup = config.get('setup', '')
+if not isinstance(tools, list) or not all(isinstance(t, str) and t and not t.startswith('-') for t in tools):
+    sys.exit(f'{path}: mise must be a list of tool names or tool@version strings')
+if not isinstance(setup, str):
+    sys.exit(f'{path}: setup must be a shell script string')
+
+try:
+    if tools:
+        subprocess.run(['mise', 'install', *tools], stdout=sys.stderr, check=True)
+        bins = subprocess.check_output(['mise', 'bin-paths', *tools], text=True).splitlines()
+        print(os.pathsep.join(bins))
+        os.environ['PATH'] = os.pathsep.join([*bins, os.environ['PATH']])
+    if setup:
+        subprocess.run(['/bin/sh', '-ec', setup], stdout=sys.stderr, check=True)
+except subprocess.CalledProcessError as err:
+    sys.exit(err.returncode)

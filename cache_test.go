@@ -23,10 +23,17 @@ func TestGarageRelay(t *testing.T) {
 		}
 	}
 	write("garage.json", `{"AccessKeyID":"host-key","SecretAccessKey":"host-secret"}`)
-	obj := "/smolkite-quince/" + strings.Repeat("a", 64)
+	digest := strings.Repeat("a", 64)
+	obj := "/smolkite-cache/" + digest
+	var paths []string
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if !strings.Contains(r.Header.Get("Authorization"), "Credential=host-key/") || r.URL.Path != obj || r.Header.Get("Cookie") != "" {
+		if !strings.Contains(r.Header.Get("Authorization"), "Credential=host-key/") || !strings.HasSuffix(r.URL.Path, "/"+digest) || r.Header.Get("Cookie") != "" {
 			t.Error("incorrect signed request")
+		}
+		paths = append(paths, r.URL.Path)
+		if r.Method == "GET" && r.URL.Path != paths[0] {
+			http.NotFound(w, r)
+			return
 		}
 		io.WriteString(w, r.URL.Query().Get("partNumber"))
 	}))
@@ -35,9 +42,9 @@ func TestGarageRelay(t *testing.T) {
 	if err := registerGarage(mux, home, upstream.Listener.Addr().String()); err != nil {
 		t.Fatal(err)
 	}
-	request := func(job, object string, want int) {
+	request := func(method, job, object string, want int) {
 		t.Helper()
-		req := httptest.NewRequest("PUT", "/jobs/"+job+object+"?partNumber=2&uploadId=xyz", nil)
+		req := httptest.NewRequest(method, "/jobs/"+job+object+"?partNumber=2&uploadId=xyz", nil)
 		req.Header.Set("Cookie", "secret")
 		req.Header.Set("Authorization", "guest")
 		req.Header.Set("X-Amz-Content-Sha256", "UNSIGNED-PAYLOAD")
@@ -47,14 +54,50 @@ func TestGarageRelay(t *testing.T) {
 			t.Fatalf("%s %s: got %d, want %d", job, object, res.Code, want)
 		}
 	}
-	request("current", obj, 404)
-	write("cache-grant", "current 01a2958a966540bfab29a6225fbb2090")
-	request("stale", obj, 404)
-	request("current", "/other/abc", 404)
-	request("current", "/smolkite-quince/not-a-digest", 404)
-	request("current", obj, 200)
-	write("cache-grant", "next 01a2958a966540bfab29a6225fbb2090")
-	request("current", obj, 404)
+	request("PUT", "current", obj, 404)
+	grantJob(t, home, "current", pipeline, "trunk", "false", "")
+	copyReq := httptest.NewRequest("PUT", "/jobs/current"+obj, nil)
+	copyReq.Header.Set("X-Amz-Copy-Source", "smolkite-cache/other/"+digest)
+	res := httptest.NewRecorder()
+	mux.ServeHTTP(res, copyReq)
+	if res.Code != 404 || len(paths) != 0 {
+		t.Fatal("signed a guest-selected copy source")
+	}
+	request("PUT", "stale", obj, 404)
+	request("PUT", "current", "/other/abc", 404)
+	request("PUT", "current", "/smolkite-cache/not-a-digest", 404)
+	request("PUT", "current", obj, 200)
+	grantJob(t, home, "feature", pipeline, "feature/new", "false", "")
+	request("PUT", "feature", obj, 200)
+	request("GET", "feature", obj, 200)
+	grantJob(t, home, "other", "aaaaaaaa-2222-3333-4444-555555555555", "trunk", "false", "")
+	request("GET", "other", obj, 404)
+	if len(paths) != 5 || paths[0] == paths[1] || paths[1] != paths[2] || paths[0] != paths[3] || paths[4] == paths[0] {
+		t.Fatalf("unexpected branch or pipeline isolation: %v", paths)
+	}
+	cmd := exec.Command("scripts/hooks/post-bootstrap")
+	cmd.Env = []string{"HOME=" + home, "BUILDKITE_JOB_ID=current"}
+	if err := cmd.Run(); err != nil {
+		t.Fatal(err)
+	}
+	request("PUT", "current", obj, 404)
+	request("PUT", "feature", obj, 200)
+}
+
+const pipeline = "11111111-2222-3333-4444-555555555555"
+
+func grantJob(t *testing.T, home, id, project, branch, pr, tag string) {
+	t.Helper()
+	file := filepath.Join(home, id+".json")
+	data := `{"BUILDKITE_PIPELINE_ID":"` + project + `","BUILDKITE_BRANCH":"` + branch + `","BUILDKITE_PIPELINE_DEFAULT_BRANCH":"trunk","BUILDKITE_PULL_REQUEST":"` + pr + `","BUILDKITE_TAG":"` + tag + `"}`
+	if err := os.WriteFile(file, []byte(data), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command("scripts/hooks/pre-bootstrap")
+	cmd.Env = []string{"HOME=" + home, "BUILDKITE_ENV_JSON_FILE=" + file, "BUILDKITE_JOB_ID=" + id}
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("hook: %s: %v", out, err)
+	}
 }
 
 func TestWorkerBuildCache(t *testing.T) {
@@ -68,30 +111,25 @@ func TestWorkerBuildCache(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer server.Close()
-	file := filepath.Join(home, "job.json")
-	const pipeline = "01a2958a-9665-40bf-ab29-a6225fbb2090"
-	for _, tc := range []struct{ pipeline, branch, pr string }{
-		{pipeline, "main", "false"},
-		{"other", "main", "false"},
-		{pipeline, "dev", "false"},
-		{pipeline, "main", "1"},
+	for _, tc := range []struct {
+		pipeline, branch, pr, tag string
+		allowed                   bool
+	}{
+		{pipeline, "trunk", "false", "", true},
+		{"other", "trunk", "false", "", false},
+		{pipeline, "dev", "false", "", true},
+		{pipeline, "trunk", "1", "", false},
+		{pipeline, "trunk", "false", "v1", false},
+		{pipeline, "", "false", "", false},
 	} {
-		data := `{"BUILDKITE_PIPELINE_ID":"` + tc.pipeline + `","BUILDKITE_BRANCH":"` + tc.branch + `","BUILDKITE_PULL_REQUEST":"` + tc.pr + `","BUILDKITE_REPO":"git@github.com:lox/quince.git","BUILDKITE_TAG":"","BUILDKITE_JOB_ID":"current"}`
-		if err := os.WriteFile(file, []byte(data), 0600); err != nil {
-			t.Fatal(err)
-		}
-		cmd := exec.Command("scripts/hooks/pre-bootstrap")
-		cmd.Env = []string{"HOME=" + home, "BUILDKITE_ENV_JSON_FILE=" + file, "BUILDKITE_JOB_ID=current"}
-		if out, err := cmd.CombinedOutput(); err != nil {
-			t.Fatalf("hook: %s: %v", out, err)
-		}
+		grantJob(t, home, "current", tc.pipeline, tc.branch, tc.pr, tc.tag)
 		for _, job := range []string{"stale", "current"} {
 			for _, method := range []string{"GET", "PUT"} {
 				req := httptest.NewRequest(method, "/jobs/"+job+"/buildcache/abcd?output_id=1234", nil)
 				res := httptest.NewRecorder()
 				server.Handler.ServeHTTP(res, req)
-				if job == "current" && tc.pipeline == pipeline && tc.branch == "main" && tc.pr == "false" {
-					if res.Body.String() != "/buildcache/01a2958a966540bfab29a6225fbb2090abcd?output_id=1234" {
+				if job == "current" && tc.allowed {
+					if !strings.HasPrefix(res.Body.String(), "/buildcache/11111111222233334444555555555555") || !strings.HasSuffix(res.Body.String(), "abcd?output_id=1234") {
 						t.Fatalf("unexpected upstream request: %s", res.Body.String())
 					}
 				} else if res.Code != 404 {

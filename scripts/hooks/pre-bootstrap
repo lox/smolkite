@@ -1,18 +1,4 @@
-#!/usr/bin/python3 -I
-import json
-import os
-from pathlib import Path
-
-# The worker runs one job at a time. Revoke the previous grant before every job.
-grant = Path(os.environ['HOME']) / 'cache-grant'
-grant.unlink(missing_ok=True)
-with open(os.environ['BUILDKITE_ENV_JSON_FILE']) as f:
-    job = json.load(f)
-
-pipeline = job.get('BUILDKITE_PIPELINE_ID')
-if (pipeline == '01a2958a-9665-40bf-ab29-a6225fbb2090' and
-        job.get('BUILDKITE_REPO') == 'git@github.com:lox/quince.git' and
-        job.get('BUILDKITE_BRANCH') == 'main' and
-        job.get('BUILDKITE_PULL_REQUEST') == 'false' and
-        not job.get('BUILDKITE_TAG')):
-    grant.write_text(os.environ['BUILDKITE_JOB_ID'] + ' ' + pipeline.replace('-', ''))
+#!/bin/sh
+set -eu
+# The agent removes the target at job cleanup even if post-bootstrap fails.
+ln -sf "${BUILDKITE_ENV_JSON_FILE:?}" "$HOME/grant-${BUILDKITE_JOB_ID:?}"

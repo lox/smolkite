@@ -18,6 +18,7 @@ func TestJobLifecycle(t *testing.T) {
 		{"leak", "leak", "create update start cp agent ls delete ls", false},
 		{"github", "", "create start exec exec cp agent ls delete ls", true},
 		{"worker", "", "create start exec exec cp agent ls delete ls", true},
+		{"public", "", "create start exec exec cp agent ls delete ls", true},
 		{"packages", "exec", "create start exec delete ls", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -39,7 +40,7 @@ case "$op" in
 update) test "$5" = --no-net ;;
 agent)
   case " $* " in *' --token file://TOKEN '*) ;; *) exit 4;; esac
-  if [ 'MODE' = worker ]; then
+  if [ 'MODE' = worker ] || [ 'MODE' = public ]; then
     case " $* " in *--acquire-job*|*--reflect-exit-status*|*default*) exit 6;; esac
     case " $* " in *' --queue ovh '*) ;; *) exit 7;; esac
   else
@@ -63,7 +64,9 @@ ls) if [ ! -f "$HOME/parent" ]; then echo '[]'; elif [ 'FAIL' = leak ]; then ech
 esac
 `
 			policy := ""
-			if tc.github {
+			if tc.name == "public" {
+				policy = " --block-private"
+			} else if tc.github {
 				policy = " --block-private --allow-host-pattern github.com --allow-host-pattern dl-cdn.alpinelinux.org"
 			}
 			script = strings.NewReplacer("LOG", log, "FAIL", tc.fail, "MODE", tc.name, "POLICY", policy, "file://TOKEN", "file://"+token).Replace(script)
@@ -76,10 +79,10 @@ esac
 				}
 			}
 			job, queue := "demo", ""
-			if tc.name == "worker" {
+			if tc.name == "worker" || tc.name == "public" {
 				job, queue = "", "ovh"
 			}
-			err := run(t.Context(), dir, job, queue, token, tc.github, 0)
+			err := run(t.Context(), dir, job, queue, token, tc.github, tc.name == "public", 0)
 			if (err != nil) != (tc.fail != "") {
 				t.Fatalf("unexpected error: %v", err)
 			}
