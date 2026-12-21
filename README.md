@@ -1,20 +1,32 @@
 # Smolkite
 
-Run a Buildkite job in a disposable Linux amd64 microVM. Smolkite boots a
-[SmolVM](https://github.com/smol-machines/smolvm) parent for the invocation and
-copies the same agent binary used by the host into it. The
-[experimental Buildkite executor](https://github.com/buildkite/agent/pull/4843)
-branches the parent for each job and streams output back to the host agent.
+Smolkite runs each Buildkite job in a fresh Linux microVM on your own hardware.
+The trick is to boot Linux once and give each job its own copy of the running machine.
 
-By default, guests run command-only jobs offline. Pass `--github` for public
-GitHub checkout over HTTPS. Add `--cache-port` to reuse Go builds and Go and
-npm downloads across disposable jobs. Use only trusted jobs: an allowed host
-can receive data from the job.
+Say your tests start a web server on port 3000 and crash before shutting it
+down. The next job can use port 3000 straight away. With [caching enabled](#configure-a-repository),
+it can also reuse the Go packages the last successful build compiled.
+
+A persistent worker keeps a [SmolVM](https://github.com/smol-machines/smolvm)
+ready with build tools installed. When the Buildkite agent picks up a job,
+it runs your command in a private copy of that VM and streams the logs back
+to Buildkite. It deletes the copy when the job finishes, even on failure.
+
+Smolkite uses an [experimental Buildkite agent executor](https://github.com/buildkite/agent/pull/4843)
+and requires a Linux amd64 host with KVM. **Run trusted jobs only.** A fresh
+VM keeps jobs from inheriting each other's working directories, but code in
+a job can still read its secrets and send them to any host it can reach.
+
+[Try it locally](#try-it-without-a-buildkite-account) or
+[connect a worker to a Buildkite queue](#run-a-persistent-worker).
 
 ## Try it without a Buildkite account
 
 Use a Linux amd64 machine with access to `/dev/kvm`, Bash, Git, curl, GNU tar,
 sha256sum and Go 1.27.3. Run as an unprivileged user on a disposable worker.
+
+The guest runs offline by default. You can also try a public GitHub checkout
+with `--github` or [test the Go and npm caches](#reuse-go-and-npm-caches-for-single-jobs).
 
 ```sh
 bash scripts/build
@@ -40,7 +52,7 @@ before branching. Both jobs check out a pinned revision of `golang/example`,
 verify HEAD, test and build `hello`, check its output and require DNS to
 resolve `github.com` but not `example.com`.
 
-## Reuse Go and npm caches
+## Reuse Go and npm caches for single jobs
 
 Run `bash scripts/smoke-cache` after building the binaries and installing the
 runtime. It starts a disposable [content-cache](https://github.com/buildkite/content-cache)
