@@ -1,0 +1,23 @@
+steps:
+  - label: ':go: Check Quince on OVH'
+    key: check
+    if: '(build.source == "ui" || build.source == "api") && build.branch == "main" && build.pull_request.id == null && build.tag == null'
+    agents:
+      queue: ovh
+    timeout_in_minutes: 15
+    env:
+      BUILDKITE_BOOTSTRAP_PHASES: checkout,command
+      BUILDKITE_COMMIT_RESOLVED: 'true'
+      GOFLAGS: '-trimpath -count=1'
+      GOTOOLCHAIN: local
+      GOMAXPROCS: '4'
+      GOCACHE: /tmp/objects
+    command: |
+      set -eu
+      git rev-parse HEAD
+      mise trust mise.toml
+      mise exec go node -- go version
+      mise exec go node -- node --version
+      garage-cache restore
+      mise exec go node -- .buildkite/check
+      garage-cache save

@@ -48,6 +48,11 @@ func serveCache(socket string, port int, buildCache bool) (*http.Server, error) 
 		}
 		mux.HandleFunc("GET /jobs/{job}/buildcache/{id}", scoped)
 		mux.HandleFunc("PUT /jobs/{job}/buildcache/{id}", scoped)
+		if os.Getenv("CREDENTIALS_DIRECTORY") != "" {
+			if err := registerGarage(mux, filepath.Dir(socket), "127.0.0.1:19392"); err != nil {
+				return nil, err
+			}
+		}
 	}
 	listener, err := net.Listen("unix", socket)
 	if err != nil {

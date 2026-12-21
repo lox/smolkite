@@ -1,0 +1,30 @@
+[Unit]
+Description=Smolkite Buildkite cache storage
+After=local-fs.target
+
+[Service]
+DynamicUser=yes
+StateDirectory=smolkite-garage
+StateDirectoryMode=0700
+LoadCredential=garage.toml:/etc/smolkite/garage.toml
+ExecStart=/opt/smolkite/garage -c %d/garage.toml server
+Restart=on-failure
+RestartSec=10s
+TimeoutStopSec=90s
+MemoryMax=512M
+MemorySwapMax=0
+CPUQuota=100%
+Nice=10
+IOWeight=10
+CPUWeight=10
+LimitCORE=0
+UMask=0077
+ProtectHome=yes
+PrivateDevices=yes
+NoNewPrivileges=yes
+IPAddressDeny=any
+IPAddressAllow=127.0.0.1/32
+RestrictAddressFamilies=AF_INET AF_UNIX
+
+[Install]
+WantedBy=multi-user.target

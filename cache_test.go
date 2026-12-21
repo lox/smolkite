@@ -9,8 +9,53 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 )
+
+func TestGarageRelay(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("CREDENTIALS_DIRECTORY", home)
+	write := func(name, data string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(home, name), []byte(data), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("garage.json", `{"AccessKeyID":"host-key","SecretAccessKey":"host-secret"}`)
+	obj := "/smolkite-quince/" + strings.Repeat("a", 64)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.Contains(r.Header.Get("Authorization"), "Credential=host-key/") || r.URL.Path != obj || r.Header.Get("Cookie") != "" {
+			t.Error("incorrect signed request")
+		}
+		io.WriteString(w, r.URL.Query().Get("partNumber"))
+	}))
+	defer upstream.Close()
+	mux := http.NewServeMux()
+	if err := registerGarage(mux, home, upstream.Listener.Addr().String()); err != nil {
+		t.Fatal(err)
+	}
+	request := func(job, object string, want int) {
+		t.Helper()
+		req := httptest.NewRequest("PUT", "/jobs/"+job+object+"?partNumber=2&uploadId=xyz", nil)
+		req.Header.Set("Cookie", "secret")
+		req.Header.Set("Authorization", "guest")
+		req.Header.Set("X-Amz-Content-Sha256", "UNSIGNED-PAYLOAD")
+		res := httptest.NewRecorder()
+		mux.ServeHTTP(res, req)
+		if res.Code != want || want == 200 && res.Body.String() != "2" {
+			t.Fatalf("%s %s: got %d, want %d", job, object, res.Code, want)
+		}
+	}
+	request("current", obj, 404)
+	write("cache-grant", "current 01a2958a966540bfab29a6225fbb2090")
+	request("stale", obj, 404)
+	request("current", "/other/abc", 404)
+	request("current", "/smolkite-quince/not-a-digest", 404)
+	request("current", obj, 200)
+	write("cache-grant", "next 01a2958a966540bfab29a6225fbb2090")
+	request("current", obj, 404)
+}
 
 func TestWorkerBuildCache(t *testing.T) {
 	home := t.TempDir()

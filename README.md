@@ -76,7 +76,7 @@ compiled objects. Never use a trusted main cache for pull requests. The server
 also trusts local host processes. Use a dedicated server without upstream
 credentials and only public dependencies. Keep `go.sum` and npm lockfiles in Git.
 
-Cache mode uses 2 vCPUs and 2 GiB RAM instead of 1 vCPU and 512 MiB. Each
+Single-job cache mode uses 2 vCPUs and 2 GiB RAM instead of 1 vCPU and 512 MiB. Each
 single-job invocation installs Alpine's Go, Node, npm, C build tools, Bash, coreutils and
 socat. This does not install project-specific toolchains or restore Buildkite
 cache archives. Use `go test -count=1 -race ./...` to rerun tests while reusing
@@ -98,11 +98,13 @@ time for the longest job plus cleanup. See `scripts/smolkite.service` for a
 systemd example. Adjust the install path and queue before enabling it.
 
 Use `BUILDKITE_BOOTSTRAP_PHASES: checkout,command` for public GitHub jobs
-with resolved commits. The guest cannot reach Buildkite for metadata calls.
+with resolved commits. Persistent cache workers also allow the guest to reach
+`agent-edge.buildkite.com` and `agent.buildkite.com` for registry calls.
 Use `command` alone for jobs without checkout.
 
 For the systemd example, run `bash scripts/guest-tools` in the release
-directory first, then install both `scripts/smolkite*.service` units. The
+directory first, configure Garage as below and install all three
+`scripts/smolkite*.service` units. The
 worker starts `smolkite-downloads.service` on loopback port 18134. With
 `--queue` and `--cache-port`, guests can fetch public Go modules and npm
 packages. Compiled objects are opt-in. Install `scripts/hooks/pre-bootstrap`
@@ -114,7 +116,35 @@ relay checks the job ID and prefixes Go action IDs with the pipeline ID.
 Keep the cache server on trusted host loopback, separate from single-job
 servers that allow unscoped writes. Use only trusted pipelines on this queue.
 
-In an approved Buildkite command, set the following before invoking Go:
+### Store Go archives in Garage
+
+The OVH worker uses four vCPUs, 2 GiB guest RAM and an 8 GiB overlay. The
+worker and its guests share a 4 GiB systemd limit. Garage runs separately.
+Install Garage v2.6.0 at `/opt/smolkite/garage`. Use a root-only
+`/etc/smolkite/garage.toml` with a fresh RPC secret, single-node replication,
+SQLite and `meta` and `data` under `/var/lib/smolkite-garage`. Bind S3 to
+`127.0.0.1:19392` in region `garage` and RPC to `127.0.0.1:19393`.
+Start Garage, assign and apply the node layout, then create `smolkite-quince`.
+Limit it to 8 GiB and 10,000 objects, expire objects after three days and
+abort incomplete uploads after one day. Give a dedicated key read/write
+access only to this bucket. Put its `AccessKeyID` and `SecretAccessKey` in
+`/etc/smolkite/garage.json` as a root-only JSON object.
+
+Use an agent-managed Buildkite registry named `ovh-garage` with pipeline
+and branch scopes and main fallback. Use `.buildkite/quince-ovh.yml` as
+the inline configuration of the manual Quince pipeline. Only trusted
+operators should trigger it with reviewed main SHAs. The hook checks the
+branch label, not commit ancestry. The guest uses placeholder credentials;
+the host signs object requests for the granted job. A grant allows access
+to the whole project's cache, not just the current commit.
+
+`garage-cache restore` repopulates `/tmp/objects` before checks. A new
+commit can reuse an earlier archive if `mise.toml` matches. Only successful
+checks reach `garage-cache save`. A miss builds from scratch. Go and npm
+downloads still use content-cache.
+
+To use content-cache for compiled packages **instead** of Garage, omit
+both archive commands and set the following before invoking Go:
 
 ```sh
 export GOCACHEPROG="/usr/local/bin/content-cache cacheprog --server http://127.0.0.1:8080/jobs/$BUILDKITE_JOB_ID"

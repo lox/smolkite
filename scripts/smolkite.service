@@ -1,7 +1,7 @@
 [Unit]
 Description=Smolkite OVH Buildkite worker
-After=network-online.target smolkite-downloads.service
-Wants=network-online.target smolkite-downloads.service
+After=network-online.target smolkite-downloads.service smolkite-garage.service
+Wants=network-online.target smolkite-downloads.service smolkite-garage.service
 ConditionFileNotEmpty=/etc/smolkite/hosted-ovh.token
 StartLimitIntervalSec=600
 StartLimitBurst=5
@@ -10,6 +10,7 @@ StartLimitBurst=5
 DynamicUser=yes
 SupplementaryGroups=kvm
 LoadCredential=agent-token:/etc/smolkite/hosted-ovh.token
+LoadCredential=garage.json:/etc/smolkite/garage.json
 ExecStart=/opt/smolkite/current/bin/smolkite --queue ovh --github --cache-port 18134 --token-file %d/agent-token
 KillMode=mixed
 TimeoutStopSec=17min
@@ -18,9 +19,10 @@ RestartSec=30s
 PrivateTmp=yes
 ProtectHome=yes
 UMask=0077
-CPUQuota=200%
+CPUQuota=400%
+LimitCORE=0
 # The warm parent and its active 2 GiB child share this limit.
-MemoryMax=3584M
+MemoryMax=4096M
 MemorySwapMax=0
 TasksMax=512
 

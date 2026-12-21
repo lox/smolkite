@@ -88,7 +88,12 @@ func run(ctx context.Context, dir, job, queue, token string, github bool, cacheP
 			return errors.Join(err, os.RemoveAll(home))
 		}
 		defer server.Close()
-		create = append(create, "--cpus", "2", "--mem", "2048", "--storage", "4", "--overlay", "4",
+		cpus, overlay := "2", "4"
+		if queue != "" {
+			cpus, overlay = "4", "8"
+			create = append(create, "--allow-host-pattern", "agent-edge.buildkite.com", "--allow-host-pattern", "agent.buildkite.com")
+		}
+		create = append(create, "--cpus", cpus, "--mem", "2048", "--storage", "4", "--overlay", overlay,
 			"--mount-socket", socket+":/run/content-cache.sock",
 			"--env", "GOPROXY=http://127.0.0.1:8080/goproxy",
 			"--env", "NPM_CONFIG_REGISTRY=http://127.0.0.1:8080/npm/")
@@ -141,6 +146,7 @@ func run(ctx context.Context, dir, job, queue, token string, github bool, cacheP
 		setup = append(setup, []string{"cp", "--mode", "755", filepath.Join(dir, "content-cache"), "base:/usr/local/bin/content-cache"})
 		if queue != "" {
 			setup = append(setup,
+				[]string{"cp", "--mode", "755", filepath.Join(dir, "..", "scripts", "garage-cache"), "base:/usr/local/bin/garage-cache"},
 				[]string{"cp", filepath.Join(dir, "guest-tools.tar.gz"), "base:/tmp/guest-tools.tar.gz"},
 				[]string{"exec", "--name", "base", "--", "sh", "-ec", "tar xzf /tmp/guest-tools.tar.gz -C / && rm /tmp/guest-tools.tar.gz && mise --version"})
 		}
