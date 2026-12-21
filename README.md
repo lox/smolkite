@@ -105,7 +105,23 @@ For the systemd example, run `bash scripts/guest-tools` in the release
 directory first, then install both `scripts/smolkite*.service` units. The
 worker starts `smolkite-downloads.service` on loopback port 18134. With
 `--queue` and `--cache-port`, guests can fetch public Go modules and npm
-packages but cannot read or write compiled objects across jobs.
+packages. Compiled objects are opt-in. Install `scripts/hooks/pre-bootstrap`
+as an executable on the host with Python 3.8+ and keep the worker at one
+job at a time. The hook clears the previous job's grant, then checks the
+agent's job JSON against the allowed pipeline ID, repository and branch.
+Only the Quince trial on main (no PRs or tags) currently qualifies. The
+relay checks the job ID and prefixes Go action IDs with the pipeline ID.
+Keep the cache server on trusted host loopback, separate from single-job
+servers that allow unscoped writes. Use only trusted pipelines on this queue.
+
+In an approved Buildkite command, set the following before invoking Go:
+
+```sh
+export GOCACHEPROG="/usr/local/bin/content-cache cacheprog --server http://127.0.0.1:8080/jobs/$BUILDKITE_JOB_ID"
+```
+
+Escape `$` as `$$` when uploading the command via `pipeline upload`. Keep
+`-count=1` to rerun tests even when the compiler finds a cached package.
 
 The parent unpacks `bin/guest-tools.tar.gz` once at startup. It includes
 mise 2026.12.3, Go 1.26.8 and Node 22.20.0 (the unofficial musl build).

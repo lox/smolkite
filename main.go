@@ -20,7 +20,7 @@ func main() {
 	github := flag.Bool("github", false, "install Git and Go and allow guest access to github.com and dl-cdn.alpinelinux.org")
 	cachePort := flag.Int("cache-port", 0, "host loopback port of a dedicated content-cache server (requires --github)")
 	job := flag.String("job", "", "acquire only this Buildkite job ID on the default queue")
-	queue := flag.String("queue", "", "run one persistent worker on this queue (cache limited to downloads)")
+	queue := flag.String("queue", "", "run one persistent worker on this queue")
 	token := flag.String("token-file", "", "absolute path to a Buildkite registration token")
 	flag.Parse()
 	local := *smoke && *job == "" && *queue == "" && *token == ""
@@ -138,9 +138,8 @@ func run(ctx context.Context, dir, job, queue, token string, github bool, cacheP
 		setup = append(setup, []string{"exec", "--name", "base", "--", "git", "config", "--system", "url.https://github.com/.insteadOf", "git@github.com:"})
 	}
 	if cachePort != 0 {
-		if queue == "" {
-			setup = append(setup, []string{"cp", "--mode", "755", filepath.Join(dir, "content-cache"), "base:/usr/local/bin/content-cache"})
-		} else {
+		setup = append(setup, []string{"cp", "--mode", "755", filepath.Join(dir, "content-cache"), "base:/usr/local/bin/content-cache"})
+		if queue != "" {
 			setup = append(setup,
 				[]string{"cp", filepath.Join(dir, "guest-tools.tar.gz"), "base:/tmp/guest-tools.tar.gz"},
 				[]string{"exec", "--name", "base", "--", "sh", "-ec", "tar xzf /tmp/guest-tools.tar.gz -C / && rm /tmp/guest-tools.tar.gz && mise --version"})
@@ -167,6 +166,9 @@ echo 'content-cache unavailable' >&2; exit 1`})
 		}
 		if queue != "" {
 			args = append(args, "--queue", queue)
+			if cachePort != 0 {
+				args = append(args, "--hooks-path", filepath.Join(dir, "..", "scripts", "hooks"))
+			}
 		} else {
 			args = append(args, "--acquire-job", id, "--reflect-exit-status", "--tags", "queue=default")
 		}

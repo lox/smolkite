@@ -6,9 +6,56 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"os/exec"
 	"path/filepath"
 	"testing"
 )
+
+func TestWorkerBuildCache(t *testing.T) {
+	home := t.TempDir()
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		io.WriteString(w, r.RequestURI)
+	}))
+	defer upstream.Close()
+	server, err := serveCache(filepath.Join(home, "cache.sock"), upstream.Listener.Addr().(*net.TCPAddr).Port, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer server.Close()
+	file := filepath.Join(home, "job.json")
+	const pipeline = "01a2958a-9665-40bf-ab29-a6225fbb2090"
+	for _, tc := range []struct{ pipeline, branch, pr string }{
+		{pipeline, "main", "false"},
+		{"other", "main", "false"},
+		{pipeline, "dev", "false"},
+		{pipeline, "main", "1"},
+	} {
+		data := `{"BUILDKITE_PIPELINE_ID":"` + tc.pipeline + `","BUILDKITE_BRANCH":"` + tc.branch + `","BUILDKITE_PULL_REQUEST":"` + tc.pr + `","BUILDKITE_REPO":"git@github.com:lox/quince.git","BUILDKITE_TAG":"","BUILDKITE_JOB_ID":"current"}`
+		if err := os.WriteFile(file, []byte(data), 0600); err != nil {
+			t.Fatal(err)
+		}
+		cmd := exec.Command("scripts/hooks/pre-bootstrap")
+		cmd.Env = []string{"HOME=" + home, "BUILDKITE_ENV_JSON_FILE=" + file, "BUILDKITE_JOB_ID=current"}
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("hook: %s: %v", out, err)
+		}
+		for _, job := range []string{"stale", "current"} {
+			for _, method := range []string{"GET", "PUT"} {
+				req := httptest.NewRequest(method, "/jobs/"+job+"/buildcache/abcd?output_id=1234", nil)
+				res := httptest.NewRecorder()
+				server.Handler.ServeHTTP(res, req)
+				if job == "current" && tc.pipeline == pipeline && tc.branch == "main" && tc.pr == "false" {
+					if res.Body.String() != "/buildcache/01a2958a966540bfab29a6225fbb2090abcd?output_id=1234" {
+						t.Fatalf("unexpected upstream request: %s", res.Body.String())
+					}
+				} else if res.Code != 404 {
+					t.Fatalf("unexpected %s access for %s %+v", method, job, tc)
+				}
+			}
+		}
+	}
+}
 
 func TestCacheSocket(t *testing.T) {
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

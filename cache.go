@@ -7,7 +7,10 @@ import (
 	"net/http"
 	"net/http/httputil"
 	"net/url"
+	"os"
 	"path"
+	"path/filepath"
+	"strings"
 	"time"
 )
 
@@ -28,6 +31,23 @@ func serveCache(socket string, port int, buildCache bool) (*http.Server, error) 
 	if buildCache {
 		mux.Handle("GET /buildcache/{id}", proxy)
 		mux.Handle("PUT /buildcache/{id}", proxy)
+	} else {
+		grant := filepath.Join(filepath.Dir(socket), "cache-grant")
+		scoped := func(w http.ResponseWriter, r *http.Request) {
+			data, err := os.ReadFile(grant)
+			job, namespace, ok := strings.Cut(string(data), " ")
+			if err != nil || !ok || job != r.PathValue("job") || len(namespace) != 32 {
+				http.NotFound(w, r)
+				return
+			}
+			// content-cache indexes actions by hex ID. A fixed-width pipeline
+			// prefix keeps identical actions separate across trusted projects.
+			r.URL.Path = "/buildcache/" + namespace + r.PathValue("id")
+			r.URL.RawPath = ""
+			proxy.ServeHTTP(w, r)
+		}
+		mux.HandleFunc("GET /jobs/{job}/buildcache/{id}", scoped)
+		mux.HandleFunc("PUT /jobs/{job}/buildcache/{id}", scoped)
 	}
 	listener, err := net.Listen("unix", socket)
 	if err != nil {
