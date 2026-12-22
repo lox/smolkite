@@ -12,10 +12,19 @@ try:
         config = yaml.safe_load(f)
 except yaml.YAMLError as err:
     sys.exit(f'{path}: {err}')
-if not isinstance(config, dict) or config.keys() - {'mise', 'setup', 'checkout'}:
-    sys.exit(f'{path}: expected a mapping with only mise, setup and checkout keys')
+if not isinstance(config, dict) or config.keys() - {'mise', 'setup', 'checkout', 'prepare'}:
+    sys.exit(f'{path}: expected only mise, setup, checkout and prepare keys')
 if 'checkout' in config and config['checkout'] != 'snapshot':
     sys.exit(f'{path}: expected checkout: snapshot')
+preparing = sys.argv[1:] == ['prepare']
+if preparing or 'prepare' in config:
+    recipe = config.get('prepare')
+    if (config.get('checkout') != 'snapshot' or not isinstance(recipe, dict)
+            or recipe.keys() != {'inputs', 'commands'}):
+        sys.exit(f'{path}: prepare requires checkout: snapshot, inputs and commands')
+    for key, values in recipe.items():
+        if not isinstance(values, list) or not values or not all(isinstance(s, str) and s.strip() for s in values):
+            sys.exit(f'{path}: prepare.{key} must be a nonempty list of strings')
 tools = config.get('mise', [])
 setup = config.get('setup', '')
 if not isinstance(tools, list) or not all(isinstance(t, str) and t and not t.startswith('-') for t in tools):
@@ -25,11 +34,15 @@ if not isinstance(setup, str):
 
 try:
     if tools:
-        subprocess.run(['mise', 'install', *tools], stdout=sys.stderr, check=True)
+        if not os.path.exists('/tmp/smolkite-prepared'):
+            subprocess.run(['mise', 'install', *tools], stdout=sys.stderr, check=True)
         bins = subprocess.check_output(['mise', 'bin-paths', *tools], text=True).splitlines()
         print(os.pathsep.join(bins))
         os.environ['PATH'] = os.pathsep.join([*bins, os.environ['PATH']])
-    if setup:
+    if preparing:
+        for command in recipe['commands']:
+            subprocess.run(['/bin/sh', '-ec', command], stdout=sys.stderr, check=True)
+    elif setup:
         subprocess.run(['/bin/sh', '-ec', setup], stdout=sys.stderr, check=True)
 except subprocess.CalledProcessError as err:
     sys.exit(err.returncode)

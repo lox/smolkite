@@ -27,6 +27,7 @@ type project struct {
 type mirror struct {
 	project
 	dir, remote string
+	parent      *generation
 }
 
 var (
@@ -54,7 +55,7 @@ func readProjects(path, root string) (map[string]*mirror, error) {
 		if !pipelineID.MatchString(id) || !repository.MatchString(p.Repository) || strings.HasSuffix(p.Repository, ".git") || p.Branch == "" || (p.TokenFile != "" && !filepath.IsAbs(p.TokenFile)) {
 			return nil, fmt.Errorf("invalid project %q: expected a pipeline UUID, owner/repo, branch and optional absolute token_file", id)
 		}
-		result[id] = &mirror{p, filepath.Join(root, id), "https://github.com/" + p.Repository + ".git"}
+		result[id] = &mirror{project: p, dir: filepath.Join(root, id), remote: "https://github.com/" + p.Repository + ".git"}
 	}
 	return result, nil
 }
@@ -136,7 +137,10 @@ func (m *mirror) snapshot(ctx context.Context, env map[string]string, dest strin
 	return base, m.pack(ctx, sha, dest)
 }
 
-type projectConfig struct{ Checkout string }
+type projectConfig struct {
+	Checkout string
+	Prepare  *struct{ Inputs []string }
+}
 
 func (m *mirror) config(ctx context.Context, sha string) (projectConfig, error) {
 	var config projectConfig

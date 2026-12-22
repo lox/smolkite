@@ -37,3 +37,48 @@ pre-checkout hook makes it a local Git remote for the agent's normal checkout.
 The GitHub credential, bare mirror and host control socket stay on the host.
 Run `bash scripts/test-checkout` after `bash scripts/build` to check the
 agent's fail-closed verification with only the file transport available.
+
+## Prepare tools and dependencies once
+
+When many jobs spend time restoring the same files, prepare a VM from the
+trusted default branch. A job gets a fresh copy of that VM and a checkout
+of its own commit. Jobs never update the parent. For example:
+
+```yaml
+checkout: snapshot
+mise: [go, node]
+prepare:
+  inputs: [mise.toml, go.mod, go.sum, package.json, package-lock.json]
+  commands:
+    - go mod download
+    - GOCACHE=/tmp/objects go build -trimpath -race ./...
+    - npm ci --ignore-scripts --no-audit --no-fund
+```
+
+Set `GOCACHE=/tmp/objects` and `GOFLAGS=-trimpath -count=1` on the job too.
+The first flag makes compiled packages reusable across checkout paths. The
+second makes Go run the tests every time. `npm ci` warms the download cache;
+run it again in the job to install `node_modules` in that checkout.
+
+The host compares the recipe and up to 64 named input files against the
+default branch. Use repository-relative paths to regular files. Include
+every file that selects tools or dependencies. If the inputs match, the
+first job pays for preparation. Smolkite installs the selected tools and
+runs each command in a separate `/bin/sh -ec` in a temporary checkout of
+the default branch tip. It provides no job environment or Git credentials.
+Only files outside the checkout survive. Never put secrets in this VM:
+all eligible branches of the same pipeline can read its contents.
+
+Source changes reuse the parent. A changed recipe or input on the default
+branch replaces it on the next matching job. At 03:00 UTC the worker starts
+refreshing existing parents from scratch, one per idle minute. It keeps at
+most one project running and stops it after ten idle minutes. SmolVM 1.42
+cannot pause a VM with a published socket, so the worker keeps the disk,
+restarts the VM and checks the cache relay before using it again. A worker
+restart starts cold.
+
+Prepared jobs skip both archive restore and save. A different input on a
+topic branch, a missing input, or a failed preparation uses the generic VM
+and the usual `.buildkite/cache.yml` hooks. `setup` still runs in every job.
+Preparation has a five-minute deadline. A failed Git verification still
+rejects the job, and malformed guest configuration still fails setup.

@@ -131,8 +131,10 @@ single-job servers that permit unscoped writes.
 On a persistent cache worker, both repository files are optional. A normal
 Buildkite command works without either. For private GitHub repositories or
 jobs that only need one commit, [enable local checkout](docs/projects.md).
-To put tools on the command's PATH
-and run setup in the guest, add `.buildkite/smolkite.yml`:
+You can also [prepare tools and dependencies once](docs/projects.md#prepare-tools-and-dependencies-once)
+on the default branch so fresh VMs start with warm caches and skip the
+archive transfer. To put tools on the command's PATH and run setup in the
+guest, add `.buildkite/smolkite.yml`:
 
 ```yaml
 mise: [go, node]
@@ -168,8 +170,8 @@ caches:
     target_paths: [/tmp/mise-cache]
 ```
 
-The guest hooks restore before tool installation and save after a successful
-command. Do not also invoke `garage-cache` in the pipeline. Cache only
+On the generic VM, guest hooks restore before tool installation and save
+after a successful command. Do not also invoke `garage-cache` in the pipeline. Cache only
 job-private paths, never credentials. The optional mise download cache saves
 bandwidth, but mise can still contact upstream to revalidate a download.
 `/opt/mise` contains the preinstalled tools and must not be replaced.

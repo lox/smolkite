@@ -19,7 +19,7 @@ setup: |
   node --version >> version
 YAML
 BUILDKITE_COMMAND='go version > actual && node --version >> actual && cmp version actual' buildkite-agent bootstrap
-for invalid in 'network: host' 'mise: go' 'setup: exit 17'; do
+for invalid in 'network: host' 'mise: go' 'setup: exit 17' 'prepare: {}' 'checkout: remote'; do
   echo "$invalid" > "$config"
   if BUILDKITE_COMMAND='touch unexpected' buildkite-agent bootstrap; then
     echo "accepted $invalid" >&2
@@ -27,3 +27,20 @@ for invalid in 'network: host' 'mise: go' 'setup: exit 17'; do
   fi
   test ! -e "$work/unexpected"
 done
+
+cat > "$config" <<'YAML'
+checkout: snapshot
+mise: [go@1.26.8]
+prepare:
+  inputs: [go.mod]
+  commands: ["go version > prepared"]
+setup: test ! -f prepared && touch per-job
+YAML
+BUILDKITE_COMMAND='test -f per-job && test ! -f prepared' buildkite-agent bootstrap
+(
+  cd "$work"
+  rm per-job
+  smolkite-setup prepare
+  grep -F go1.26.8 prepared
+  test ! -f per-job
+)
