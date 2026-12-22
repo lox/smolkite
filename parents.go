@@ -16,10 +16,10 @@ import (
 )
 
 type generation struct {
-	name          string
-	key           [32]byte
-	used, refresh time.Time
-	stopped       bool
+	name    string
+	key     [32]byte
+	refresh time.Time
+	stopped bool
 }
 
 // Git's tree entries bind path, executable mode and content. Always include
@@ -92,7 +92,6 @@ func (w *worker) selectParent(ctx context.Context, m *mirror, base, job string, 
 		}
 		p.stopped = false
 	}
-	p.used = now
 	return p.name, nil
 }
 
@@ -123,7 +122,7 @@ func (w *worker) buildParent(ctx context.Context, m *mirror, base string, key [3
 	if !night.After(now) {
 		night = night.Add(24 * time.Hour)
 	}
-	m.parent = &generation{name: name, key: key, used: now, refresh: night, stopped: true}
+	m.parent = &generation{name: name, key: key, refresh: night, stopped: true}
 	log.Printf("prepared %s from %.12s as %s", m.Repository, base, name)
 	return nil
 }
@@ -156,12 +155,21 @@ func (w *worker) parkOthers(ctx context.Context, keep string) error {
 	return nil
 }
 
-func (w *worker) maintain(ctx context.Context, now time.Time) {
+func (w *worker) maintain(ctx context.Context, now time.Time) error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	// The host post-bootstrap hook removes this only after child cleanup.
 	if _, err := os.Stat(filepath.Join(w.home, "parent")); !errors.Is(err, fs.ErrNotExist) {
-		return
+		return err
+	}
+	if err := w.reconcile(ctx); err != nil {
+		return err
+	}
+	if err := w.trim(ctx); err != nil {
+		return err
+	}
+	if w.paused.Load() {
+		return w.parkOthers(ctx, "base")
 	}
 	for _, m := range w.projects {
 		p := m.parent
@@ -185,12 +193,13 @@ func (w *worker) maintain(ctx context.Context, now time.Time) {
 			if err := w.parkOthers(ctx, "base"); err != nil {
 				log.Print(err)
 			}
-			return // At most one rebuild per idle tick.
+			return w.trim(ctx) // At most one rebuild per idle tick.
 		}
-		if !p.stopped && now.Sub(p.used) >= 10*time.Minute {
+		if !p.stopped && now.Sub(m.used) >= 10*time.Minute {
 			if err := w.parkOthers(ctx, "base"); err != nil {
 				log.Print(err)
 			}
 		}
 	}
+	return nil
 }

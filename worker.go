@@ -11,15 +11,20 @@ import (
 	"os/exec"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
 // A worker has one serial agent. Its control socket is never mounted in a VM.
 type worker struct {
-	home     string
-	projects map[string]*mirror
-	machine  func(context.Context, ...string) *exec.Cmd
-	mu       sync.Mutex
+	home                   string
+	projects               map[string]*mirror
+	machine                func(context.Context, ...string) *exec.Cmd
+	mu                     sync.Mutex
+	storeBytes, minFreeGiB uint64
+	minMemoryMiB           uint64
+	lastSwap               *uint64
+	paused                 atomic.Bool
 }
 
 func (w *worker) serve() (*http.Server, error) {
@@ -64,6 +69,7 @@ func (w *worker) prepare(ctx context.Context, env map[string]string) error {
 	m := w.projects[env["BUILDKITE_PIPELINE_ID"]]
 	if m != nil && (m.TokenFile != "" || (env["BUILDKITE_PULL_REQUEST"] == "false" && env["BUILDKITE_TAG"] == "")) {
 		start := time.Now()
+		m.used = start
 		base, err := m.snapshot(ctx, env, pack)
 		if err != nil {
 			return err
@@ -80,6 +86,12 @@ func (w *worker) prepare(ctx context.Context, env map[string]string) error {
 	}
 	if err := w.parkOthers(ctx, parent); err != nil {
 		return err
+	}
+	if err := w.trim(ctx); err != nil {
+		return err
+	}
+	if m != nil && m.parent == nil {
+		parent = "base" // An oversized preparation was itself the last victim.
 	}
 	return os.WriteFile(plan, []byte(parent+"\n"), 0600)
 }

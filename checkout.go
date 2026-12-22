@@ -28,6 +28,7 @@ type mirror struct {
 	project
 	dir, remote string
 	parent      *generation
+	used        time.Time
 }
 
 var (

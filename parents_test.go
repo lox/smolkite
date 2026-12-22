@@ -30,6 +30,8 @@ func TestProjectParents(t *testing.T) {
 	fail := ""
 	w.machine = func(ctx context.Context, args ...string) *exec.Cmd {
 		switch args[0] {
+		case "ls":
+			return exec.CommandContext(ctx, "echo", `[{"name":"base","state":"running"},{"name":"`+m.parent.name+`","state":"running"}]`)
 		case "branch":
 			if args[2] != "base" || args[len(args)-1] != "--branchable" {
 				t.Fatal("preparation did not start from a clean base")
@@ -83,14 +85,18 @@ func TestProjectParents(t *testing.T) {
 	}
 	later := time.Now().Add(time.Hour)
 	m.parent.refresh = later.Add(time.Hour)
-	w.maintain(t.Context(), later)
+	if err := w.maintain(t.Context(), later); err != nil {
+		t.Fatal(err)
+	}
 	if stopped != 1 {
 		t.Fatal("stopped during an active job")
 	}
 	if err := os.Remove(plan); err != nil {
 		t.Fatal(err)
 	}
-	w.maintain(t.Context(), later)
+	if err := w.maintain(t.Context(), later); err != nil {
+		t.Fatal(err)
+	}
 	if stopped != 2 || selectParent("main", main) != first || started != 2 || relays != 2 || health != 2 {
 		t.Fatal("idle parent was not stopped and reused with a working relay")
 	}
@@ -111,7 +117,9 @@ func TestProjectParents(t *testing.T) {
 	if err := os.Remove(plan); err != nil {
 		t.Fatal(err)
 	}
-	w.maintain(t.Context(), later.Add(24*time.Hour))
+	if err := w.maintain(t.Context(), later.Add(24*time.Hour)); err != nil {
+		t.Fatal(err)
+	}
 	if len(preparations) != 3 || preparations[2] != second || deleted != 2 || !m.parent.stopped || started != 3 {
 		t.Fatalf("nightly refresh missing: %v", preparations)
 	}
@@ -122,6 +130,14 @@ func TestProjectParents(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(home, "checkout.pack")); err != nil {
 		t.Fatal("lost the job's pack on fallback")
+	}
+	fail = ""
+	w.storeBytes = 1
+	if selectParent("main", third) != "base" || m.parent != nil || deleted != 5 {
+		t.Fatal("assigned an evicted parent to a job")
+	}
+	if _, err := os.Stat(filepath.Join(home, "checkout.pack")); err != nil {
+		t.Fatal("eviction removed the verified checkout")
 	}
 }
 
