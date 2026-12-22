@@ -69,17 +69,12 @@ func run(ctx context.Context, dir string, opt options) (result error) {
 	scripts := filepath.Join(dir, "..", "scripts")
 	hooks := filepath.Join(scripts, "hooks")
 	parent, agentPath := "base", runtime
+	w := worker{home: home}
 	if opt.projects != "" {
-		projects, err := readProjects(opt.projects, filepath.Join(home, "mirrors"))
+		w.projects, err = readProjects(opt.projects, filepath.Join(home, "mirrors"))
 		if err != nil {
 			return errors.Join(err, os.RemoveAll(home))
 		}
-		w := worker{home: home, projects: projects}
-		srv, err := w.serve()
-		if err != nil {
-			return errors.Join(err, os.RemoveAll(home))
-		}
-		defer srv.Close()
 		parent, agentPath = "smolkite", filepath.Join(scripts, "executor")
 	}
 	command := func(ctx context.Context, path string, args ...string) *exec.Cmd {
@@ -187,23 +182,54 @@ func run(ctx context.Context, dir string, opt options) (result error) {
 				[]string{"cp", "--mode", "755", filepath.Join(scripts, "guest-hooks/pre-command"), "base:" + hooks + "/pre-command"},
 				[]string{"cp", "--mode", "755", filepath.Join(scripts, "guest-hooks/post-command"), "base:" + hooks + "/post-command"},
 				[]string{"cp", "--mode", "755", filepath.Join(scripts, "guest-setup"), "base:/usr/local/bin/smolkite-setup"},
+				[]string{"cp", "--mode", "755", filepath.Join(scripts, "guest-prepare"), "base:/usr/local/bin/smolkite-prepare"},
 				[]string{"cp", "--mode", "755", filepath.Join(scripts, "garage-cache"), "base:/usr/local/bin/garage-cache"},
 				[]string{"cp", filepath.Join(dir, "guest-tools.tar.gz"), "base:/tmp/guest-tools.tar.gz"},
 				[]string{"exec", "--name", "base", "--", "sh", "-ec", "tar xzf /tmp/guest-tools.tar.gz -C / && rm /tmp/guest-tools.tar.gz && mise --version"})
 		}
-		setup = append(setup,
-			[]string{"exec", "--name", "base", "--detach", "--", "socat", "TCP4-LISTEN:8080,bind=127.0.0.1,reuseaddr,fork", "UNIX-CONNECT:/run/content-cache.sock"},
-			[]string{"exec", "--name", "base", "--", "sh", "-ec", `for i in 1 2 3 4 5; do
-  wget -T 2 -qO /dev/null http://127.0.0.1:8080/health && exit 0
-  sleep 0.2
-done
-echo 'content-cache unavailable' >&2; exit 1`})
 	}
 	setup = append(setup, []string{"cp", "--mode", "755", agent, "base:/usr/local/bin/buildkite-agent"})
+	if opt.projects != "" {
+		// Release the memory dirtied unpacking tools before preparing a project.
+		setup = append(setup, []string{"exec", "--name", "base", "--", "sync"},
+			[]string{"stop", "--name", "base"}, []string{"start", "--name", "base", "--branchable"})
+	}
+	if cachePort != 0 {
+		setup = append(setup, relay("base")...)
+	}
 	for _, args := range setup {
 		if err := machine(ctx, args...).Run(); err != nil {
 			return fmt.Errorf("machine %s: %w", args[0], err)
 		}
+	}
+	if opt.projects != "" {
+		w.machine = machine
+		srv, err := w.serve()
+		if err != nil {
+			return err
+		}
+		idle, stop := context.WithCancel(ctx)
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			ticker := time.NewTicker(time.Minute)
+			defer ticker.Stop()
+			for {
+				select {
+				case now := <-ticker.C:
+					tick, cancel := context.WithTimeout(idle, 7*time.Minute)
+					w.maintain(tick, now)
+					cancel()
+				case <-idle.Done():
+					return
+				}
+			}
+		}()
+		defer func() {
+			stop()
+			srv.Close()
+			<-done
+		}()
 	}
 	launch := func(id string, extra ...string) error {
 		args := []string{
@@ -242,6 +268,9 @@ echo 'content-cache unavailable' >&2; exit 1`})
 			}
 			return err
 		}
+		if opt.projects != "" {
+			return nil // The deferred cascade also removes stopped project parents.
+		}
 		return check(ctx, 1)
 	}
 	for _, status := range []int{0, 42} {
@@ -253,4 +282,15 @@ echo 'content-cache unavailable' >&2; exit 1`})
 		}
 	}
 	return nil
+}
+
+func relay(name string) [][]string {
+	return [][]string{
+		{"exec", "--name", name, "--detach", "--", "socat", "TCP4-LISTEN:8080,bind=127.0.0.1,reuseaddr,fork", "UNIX-CONNECT:/run/content-cache.sock"},
+		{"exec", "--name", name, "--", "sh", "-ec", `for i in 1 2 3 4 5; do
+  wget -T 2 -qO /dev/null http://127.0.0.1:8080/health && exit 0
+  sleep 0.2
+done
+echo 'content-cache unavailable' >&2; exit 1`},
+	}
 }

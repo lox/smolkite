@@ -1,0 +1,14 @@
+#!/bin/sh
+set -eu
+# The host supplies the default branch tip. No job environment or hooks run here.
+dir=$(mktemp -d)
+git init -q "$dir"
+cd "$dir"
+printf '%s\n' "$1" > .git/shallow
+git index-pack --stdin < /tmp/prepare.pack >/dev/null
+git checkout -q --detach "$1"
+MISE_TRUSTED_CONFIG_PATHS="$dir" smolkite-setup prepare
+cd /
+rm -rf "$dir" /tmp/prepare.pack
+touch /tmp/smolkite-prepared
+sync

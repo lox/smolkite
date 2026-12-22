@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"sync"
 	"time"
@@ -17,6 +18,7 @@ import (
 type worker struct {
 	home     string
 	projects map[string]*mirror
+	machine  func(context.Context, ...string) *exec.Cmd
 	mu       sync.Mutex
 }
 
@@ -32,7 +34,7 @@ func (w *worker) serve() (*http.Server, error) {
 			http.Error(res, "invalid job", http.StatusBadRequest)
 			return
 		}
-		ctx, cancel := context.WithTimeout(r.Context(), 2*time.Minute)
+		ctx, cancel := context.WithTimeout(r.Context(), 8*time.Minute)
 		defer cancel()
 		if err := w.prepare(ctx, env); err != nil {
 			log.Printf("preparing %s: %v", r.PathValue("job"), err)
@@ -58,6 +60,7 @@ func (w *worker) prepare(ctx context.Context, env map[string]string) error {
 			return err
 		}
 	}
+	parent := "base"
 	m := w.projects[env["BUILDKITE_PIPELINE_ID"]]
 	if m != nil && (m.TokenFile != "" || (env["BUILDKITE_PULL_REQUEST"] == "false" && env["BUILDKITE_TAG"] == "")) {
 		start := time.Now()
@@ -66,8 +69,17 @@ func (w *worker) prepare(ctx context.Context, env map[string]string) error {
 			return err
 		}
 		if base != "" {
-			log.Printf("snapshot %s %.12s in %s", m.Repository, env["BUILDKITE_COMMIT"], time.Since(start).Round(time.Millisecond))
+			sha := env["BUILDKITE_COMMIT"]
+			log.Printf("snapshot %s %.12s in %s", m.Repository, sha, time.Since(start).Round(time.Millisecond))
+			parent, err = w.selectParent(ctx, m, base, sha, time.Now())
+			if err != nil {
+				log.Printf("%s: using base and archive cache: %v", m.Repository, err)
+				parent = "base"
+			}
 		}
 	}
-	return os.WriteFile(plan, []byte("base\n"), 0600)
+	if err := w.parkOthers(ctx, parent); err != nil {
+		return err
+	}
+	return os.WriteFile(plan, []byte(parent+"\n"), 0600)
 }
