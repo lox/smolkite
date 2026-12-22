@@ -11,7 +11,15 @@ DynamicUser=yes
 SupplementaryGroups=kvm
 LoadCredential=agent-token:/etc/smolkite/hosted-ovh.token
 LoadCredential=garage.json:/etc/smolkite/garage.json
-ExecStart=/opt/smolkite/current/bin/smolkite --queue ovh --github --public-network --cache-port 18134 --token-file %d/agent-token
+LoadCredential=projects.json:/etc/smolkite/%N.json
+# A killed worker can leave its store behind. Only this slot owns this directory.
+CacheDirectory=sk-vms%i
+CacheDirectoryMode=0700
+Environment=TMPDIR=%C/sk-vms%i/run
+ExecStartPre=/usr/bin/rm -rf -- %C/sk-vms%i/run
+ExecStartPre=/usr/bin/mkdir -m 0700 %C/sk-vms%i/run
+ExecStart=/opt/smolkite/current/bin/smolkite --queue ovh --github --public-network --cache-port 18134 --token-file %d/agent-token \
+  --projects %d/projects.json --max-store-gib 12 --min-free-gib 516 --min-memory-mib 9216
 KillMode=mixed
 TimeoutStopSec=17min
 Restart=always
@@ -21,8 +29,8 @@ ProtectHome=yes
 UMask=0077
 CPUQuota=400%
 LimitCORE=0
-# The warm parent and its active 2 GiB child share this limit.
-MemoryMax=4096M
+# The base, project parent and active child share a single cgroup.
+MemoryMax=5G
 MemorySwapMax=0
 TasksMax=512
 

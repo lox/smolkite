@@ -107,7 +107,8 @@ One agent polls the queue and runs one job at a time. It keeps the parent
 warm and branches a fresh guest for each job. Send SIGTERM to Smolkite
 alone to drain the active job before cleanup. Allow the supervisor enough
 time for the longest job plus cleanup. See `scripts/smolkite.service` for a
-systemd example. Adjust the install path and queue before enabling it.
+systemd example. Before enabling it, configure the install path, queue,
+[project map](docs/projects.md) and [host limits](docs/workers.md).
 
 Use `BUILDKITE_BOOTSTRAP_PHASES: checkout,command` for public GitHub jobs
 with resolved commits. Persistent cache workers also allow the guest to reach
@@ -121,8 +122,8 @@ Use only reviewed code and trusted build initiators. Anything the guest can
 read can leave via the internet. Without the flag, mise runs offline.
 
 For the systemd example, keep `scripts/` alongside `bin/` in the release,
-run `bash scripts/guest-tools`, configure Garage below and install all three
-`scripts/smolkite*.service` units. The worker starts a shared public Go and
+run `bash scripts/guest-tools`, configure Garage below and install the worker,
+downloads and Garage units. The worker starts a shared public Go and
 npm download cache on host loopback port 18134. Keep it separate from
 single-job servers that permit unscoped writes.
 
@@ -179,7 +180,7 @@ bandwidth, but mise can still contact upstream to revalidate a download.
 ### Store Buildkite archives in Garage
 
 The OVH worker uses four vCPUs, 2 GiB guest RAM and an 8 GiB overlay. The
-worker and its guests share a 4 GiB systemd limit. Garage runs separately.
+example worker and its guests share a 5 GiB systemd limit. Garage runs separately.
 Install Garage v2.6.0 at `/opt/smolkite/garage`. Use a root-only
 `/etc/smolkite/garage.toml` with a fresh RPC secret, single-node replication,
 SQLite and `meta` and `data` under `/var/lib/smolkite-garage`. Bind S3 to

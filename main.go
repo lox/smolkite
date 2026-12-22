@@ -3,7 +3,6 @@ package main
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -16,9 +15,10 @@ import (
 )
 
 type options struct {
-	job, queue, token, projects string
-	github, public              bool
-	cachePort                   int
+	job, queue, token, projects           string
+	github, public                        bool
+	cachePort                             int
+	minMemoryMiB, minFreeGiB, maxStoreGiB uint64
 }
 
 func main() {
@@ -31,12 +31,16 @@ func main() {
 	flag.StringVar(&opt.queue, "queue", "", "run one persistent worker on this queue")
 	flag.StringVar(&opt.token, "token-file", "", "absolute path to a Buildkite registration token")
 	flag.StringVar(&opt.projects, "projects", "", "host JSON file mapping pipeline IDs to GitHub repositories (requires --queue and --cache-port)")
+	flag.Uint64Var(&opt.minMemoryMiB, "min-memory-mib", 0, "drain below this much available host memory or on swap activity (requires --queue)")
+	flag.Uint64Var(&opt.minFreeGiB, "min-free-gib", 0, "drain below this much free space on the worker filesystem (requires --queue)")
+	flag.Uint64Var(&opt.maxStoreGiB, "max-store-gib", 0, "evict project parents and mirrors above this soft disk budget (requires --projects)")
 	flag.Parse()
 	local := *smoke && opt.job == "" && opt.queue == "" && opt.token == ""
 	single := opt.job != "" && opt.queue == ""
 	persistent := opt.queue != "" && opt.job == ""
 	live := !*smoke && (single || persistent) && filepath.IsAbs(opt.token)
 	if flag.NArg() != 0 || !(local || live) || opt.cachePort < 0 || opt.cachePort > 65535 || (opt.cachePort != 0 && !opt.github) ||
+		(!persistent && (opt.minMemoryMiB != 0 || opt.minFreeGiB != 0)) || (opt.maxStoreGiB != 0 && (opt.projects == "" || opt.maxStoreGiB >= 1<<34)) ||
 		(opt.public && (!persistent || !opt.github)) || (opt.projects != "" && (!persistent || opt.cachePort == 0)) {
 		flag.Usage()
 		os.Exit(2)
@@ -57,7 +61,9 @@ func main() {
 	}
 }
 
-func run(ctx context.Context, dir string, opt options) (result error) {
+func run(service context.Context, dir string, opt options) (result error) {
+	ctx, fail := context.WithCancelCause(service)
+	defer fail(nil)
 	github, public, cachePort, queue := opt.github, opt.public, opt.cachePort, opt.queue
 	// A fresh HOME keeps both the executor and the parent in a private VM store.
 	home, err := os.MkdirTemp("", "smolkite-")
@@ -69,7 +75,7 @@ func run(ctx context.Context, dir string, opt options) (result error) {
 	scripts := filepath.Join(dir, "..", "scripts")
 	hooks := filepath.Join(scripts, "hooks")
 	parent, agentPath := "base", runtime
-	w := worker{home: home}
+	w := worker{home: home, minMemoryMiB: opt.minMemoryMiB, minFreeGiB: opt.minFreeGiB, storeBytes: opt.maxStoreGiB << 30}
 	if opt.projects != "" {
 		w.projects, err = readProjects(opt.projects, filepath.Join(home, "mirrors"))
 		if err != nil {
@@ -88,16 +94,20 @@ func run(ctx context.Context, dir string, opt options) (result error) {
 	machine := func(ctx context.Context, args ...string) *exec.Cmd {
 		return command(ctx, filepath.Join(runtime, "smolvm"), append([]string{"machine"}, args...)...)
 	}
+	w.machine = machine
+	capacity := func() error { return w.capacity("/proc") }
+	if err := w.waitForCapacity(ctx, capacity); err != nil {
+		if queue != "" && errors.Is(err, context.Canceled) {
+			return os.RemoveAll(home)
+		}
+		return errors.Join(err, os.RemoveAll(home))
+	}
 	check := func(ctx context.Context, want int) error {
-		data, err := machine(ctx, "ls", "--json").Output()
+		machines, err := w.machines(ctx)
 		if err != nil {
 			return err
 		}
-		var machines []struct{ Name string }
-		if err := json.Unmarshal(data, &machines); err != nil {
-			return err
-		}
-		if machines == nil || len(machines) != want || want == 1 && machines[0].Name != "base" {
+		if len(machines) != want || want == 1 && machines[0].Name != "base" {
 			return fmt.Errorf("unexpected machines: %v", machines)
 		}
 		return nil
@@ -203,7 +213,6 @@ func run(ctx context.Context, dir string, opt options) (result error) {
 		}
 	}
 	if opt.projects != "" {
-		w.machine = machine
 		srv, err := w.serve()
 		if err != nil {
 			return err
@@ -218,8 +227,12 @@ func run(ctx context.Context, dir string, opt options) (result error) {
 				select {
 				case now := <-ticker.C:
 					tick, cancel := context.WithTimeout(idle, 7*time.Minute)
-					w.maintain(tick, now)
+					err := w.maintain(tick, now)
 					cancel()
+					if err != nil {
+						fail(fmt.Errorf("worker maintenance: %w", err))
+						return
+					}
 				case <-idle.Done():
 					return
 				}
@@ -248,22 +261,31 @@ func run(ctx context.Context, dir string, opt options) (result error) {
 		if github {
 			args = append(args, "--no-pty", "--no-git-submodules", "--no-ssh-keyscan")
 		}
-		cmd := command(ctx, agent, append(args, extra...)...)
-		if opt.projects != "" {
-			cmd.Env = append(cmd.Env, "SMOLKITE_WORKER=1")
+		args = append(args, extra...)
+		start := func(session context.Context) error {
+			cmd := command(session, agent, args...)
+			if opt.projects != "" {
+				cmd.Env = append(cmd.Env, "SMOLKITE_WORKER=1")
+			}
+			cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGTERM) }
+			cmd.WaitDelay = 15 * time.Second
+			if queue != "" {
+				cmd.WaitDelay = 0 // Let the active job finish before cleanup.
+			}
+			cmd.Stdout = os.Stdout
+			return cmd.Run()
 		}
-		cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGTERM) }
-		cmd.WaitDelay = 15 * time.Second
-		if queue != "" {
-			// SIGTERM drains the current job before the parent can be removed.
-			cmd.WaitDelay = 0
+		if opt.minMemoryMiB != 0 || opt.minFreeGiB != 0 {
+			return w.supervise(ctx, capacity, start)
 		}
-		cmd.Stdout = os.Stdout
-		return cmd.Run()
+		return start(ctx)
 	}
 	if opt.token != "" {
 		if err := launch(opt.job, "--token", "file://"+opt.token); err != nil {
 			if queue != "" && errors.Is(err, context.Canceled) {
+				if service.Err() == nil {
+					return context.Cause(ctx) // Failed maintenance, not a service stop.
+				}
 				return nil // The agent drained and exited successfully on SIGTERM.
 			}
 			return err
