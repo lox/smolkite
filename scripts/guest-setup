@@ -12,8 +12,10 @@ try:
         config = yaml.safe_load(f)
 except yaml.YAMLError as err:
     sys.exit(f'{path}: {err}')
-if not isinstance(config, dict) or config.keys() - {'mise', 'setup'}:
-    sys.exit(f'{path}: expected a mapping with only mise and setup keys')
+if not isinstance(config, dict) or config.keys() - {'mise', 'setup', 'checkout'}:
+    sys.exit(f'{path}: expected a mapping with only mise, setup and checkout keys')
+if 'checkout' in config and config['checkout'] != 'snapshot':
+    sys.exit(f'{path}: expected checkout: snapshot')
 tools = config.get('mise', [])
 setup = config.get('setup', '')
 if not isinstance(tools, list) or not all(isinstance(t, str) and t and not t.startswith('-') for t in tools):

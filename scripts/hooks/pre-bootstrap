@@ -1,4 +1,8 @@
 #!/bin/sh
 set -eu
+if [ "${SMOLKITE_WORKER:-}" = 1 ]; then
+  curl -qfsS --noproxy '*' --unix-socket "$HOME/control.sock" --data-binary "@${BUILDKITE_ENV_JSON_FILE:?}" \
+    "http://localhost/prepare/${BUILDKITE_JOB_ID:?}"
+fi
 # The agent removes the target at job cleanup even if post-bootstrap fails.
 ln -sf "${BUILDKITE_ENV_JSON_FILE:?}" "$HOME/grant-${BUILDKITE_JOB_ID:?}"

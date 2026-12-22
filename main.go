@@ -15,27 +15,36 @@ import (
 	"time"
 )
 
+type options struct {
+	job, queue, token, projects string
+	github, public              bool
+	cachePort                   int
+}
+
 func main() {
+	var opt options
 	smoke := flag.Bool("smoke", false, "run test jobs against a loopback API")
-	github := flag.Bool("github", false, "install Git and Go and allow guest access to github.com and dl-cdn.alpinelinux.org")
-	public := flag.Bool("public-network", false, "allow public internet on a trusted queue, still blocking private and host addresses")
-	cachePort := flag.Int("cache-port", 0, "host loopback port of a dedicated content-cache server (requires --github)")
-	job := flag.String("job", "", "acquire only this Buildkite job ID on the default queue")
-	queue := flag.String("queue", "", "run one persistent worker on this queue")
-	token := flag.String("token-file", "", "absolute path to a Buildkite registration token")
+	flag.BoolVar(&opt.github, "github", false, "install Git and Go and allow guest access to github.com and dl-cdn.alpinelinux.org")
+	flag.BoolVar(&opt.public, "public-network", false, "allow public internet on a trusted queue, still blocking private and host addresses")
+	flag.IntVar(&opt.cachePort, "cache-port", 0, "host loopback port of a dedicated content-cache server (requires --github)")
+	flag.StringVar(&opt.job, "job", "", "acquire only this Buildkite job ID on the default queue")
+	flag.StringVar(&opt.queue, "queue", "", "run one persistent worker on this queue")
+	flag.StringVar(&opt.token, "token-file", "", "absolute path to a Buildkite registration token")
+	flag.StringVar(&opt.projects, "projects", "", "host JSON file mapping pipeline IDs to GitHub repositories (requires --queue and --cache-port)")
 	flag.Parse()
-	local := *smoke && *job == "" && *queue == "" && *token == ""
-	single := *job != "" && *queue == ""
-	worker := *queue != "" && *job == ""
-	live := !*smoke && (single || worker) && filepath.IsAbs(*token)
-	if flag.NArg() != 0 || !(local || live) || *cachePort < 0 || *cachePort > 65535 || (*cachePort != 0 && !*github) || (*public && (!worker || !*github)) {
+	local := *smoke && opt.job == "" && opt.queue == "" && opt.token == ""
+	single := opt.job != "" && opt.queue == ""
+	persistent := opt.queue != "" && opt.job == ""
+	live := !*smoke && (single || persistent) && filepath.IsAbs(opt.token)
+	if flag.NArg() != 0 || !(local || live) || opt.cachePort < 0 || opt.cachePort > 65535 || (opt.cachePort != 0 && !opt.github) ||
+		(opt.public && (!persistent || !opt.github)) || (opt.projects != "" && (!persistent || opt.cachePort == 0)) {
 		flag.Usage()
 		os.Exit(2)
 	}
 	exe, err := os.Executable()
 	if err == nil {
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-		err = run(ctx, filepath.Dir(exe), *job, *queue, *token, *github, *public, *cachePort)
+		err = run(ctx, filepath.Dir(exe), opt)
 		stop()
 	}
 	if err != nil {
@@ -48,7 +57,8 @@ func main() {
 	}
 }
 
-func run(ctx context.Context, dir, job, queue, token string, github, public bool, cachePort int) (result error) {
+func run(ctx context.Context, dir string, opt options) (result error) {
+	github, public, cachePort, queue := opt.github, opt.public, opt.cachePort, opt.queue
 	// A fresh HOME keeps both the executor and the parent in a private VM store.
 	home, err := os.MkdirTemp("", "smolkite-")
 	if err != nil {
@@ -58,10 +68,24 @@ func run(ctx context.Context, dir, job, queue, token string, github, public bool
 	agent := filepath.Join(dir, "buildkite-agent")
 	scripts := filepath.Join(dir, "..", "scripts")
 	hooks := filepath.Join(scripts, "hooks")
+	parent, agentPath := "base", runtime
+	if opt.projects != "" {
+		projects, err := readProjects(opt.projects, filepath.Join(home, "mirrors"))
+		if err != nil {
+			return errors.Join(err, os.RemoveAll(home))
+		}
+		w := worker{home: home, projects: projects}
+		srv, err := w.serve()
+		if err != nil {
+			return errors.Join(err, os.RemoveAll(home))
+		}
+		defer srv.Close()
+		parent, agentPath = "smolkite", filepath.Join(scripts, "executor")
+	}
 	command := func(ctx context.Context, path string, args ...string) *exec.Cmd {
 		cmd := exec.CommandContext(ctx, path, args...)
 		cmd.Dir = home
-		cmd.Env = []string{"HOME=" + home, "PATH=" + runtime + ":/usr/bin:/bin", "TMPDIR=" + home}
+		cmd.Env = []string{"HOME=" + home, "PATH=" + agentPath + ":/usr/bin:/bin", "TMPDIR=" + home}
 		cmd.Stderr = os.Stderr
 		cmd.WaitDelay = 3 * time.Second
 		return cmd
@@ -159,6 +183,7 @@ func run(ctx context.Context, dir, job, queue, token string, github, public bool
 			// bootstrap. Populate that path in the guest with guest hooks only.
 			setup = append(setup,
 				[]string{"exec", "--name", "base", "--", "mkdir", "-p", hooks},
+				[]string{"cp", "--mode", "755", filepath.Join(scripts, "guest-hooks/pre-checkout"), "base:" + hooks + "/pre-checkout"},
 				[]string{"cp", "--mode", "755", filepath.Join(scripts, "guest-hooks/pre-command"), "base:" + hooks + "/pre-command"},
 				[]string{"cp", "--mode", "755", filepath.Join(scripts, "guest-hooks/post-command"), "base:" + hooks + "/post-command"},
 				[]string{"cp", "--mode", "755", filepath.Join(scripts, "guest-setup"), "base:/usr/local/bin/smolkite-setup"},
@@ -184,7 +209,7 @@ echo 'content-cache unavailable' >&2; exit 1`})
 		args := []string{
 			"start",
 			"--build-path", "/tmp/builds", "--shell", "/bin/sh -ec", "--sockets-path", filepath.Join(home, "s"),
-			"--experiment", "smolvm-executor", "--executor", "smolvm", "--executor-smolvm-parent", "base",
+			"--experiment", "smolvm-executor", "--executor", "smolvm", "--executor-smolvm-parent", parent,
 		}
 		if queue != "" {
 			args = append(args, "--queue", queue)
@@ -198,6 +223,9 @@ echo 'content-cache unavailable' >&2; exit 1`})
 			args = append(args, "--no-pty", "--no-git-submodules", "--no-ssh-keyscan")
 		}
 		cmd := command(ctx, agent, append(args, extra...)...)
+		if opt.projects != "" {
+			cmd.Env = append(cmd.Env, "SMOLKITE_WORKER=1")
+		}
 		cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGTERM) }
 		cmd.WaitDelay = 15 * time.Second
 		if queue != "" {
@@ -207,8 +235,8 @@ echo 'content-cache unavailable' >&2; exit 1`})
 		cmd.Stdout = os.Stdout
 		return cmd.Run()
 	}
-	if token != "" {
-		if err := launch(job, "--token", "file://"+token); err != nil {
+	if opt.token != "" {
+		if err := launch(opt.job, "--token", "file://"+opt.token); err != nil {
 			if queue != "" && errors.Is(err, context.Canceled) {
 				return nil // The agent drained and exited successfully on SIGTERM.
 			}

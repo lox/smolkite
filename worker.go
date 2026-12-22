@@ -1,0 +1,73 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"log"
+	"net"
+	"net/http"
+	"os"
+	"path/filepath"
+	"sync"
+	"time"
+)
+
+// A worker has one serial agent. Its control socket is never mounted in a VM.
+type worker struct {
+	home     string
+	projects map[string]*mirror
+	mu       sync.Mutex
+}
+
+func (w *worker) serve() (*http.Server, error) {
+	l, err := net.Listen("unix", filepath.Join(w.home, "control.sock"))
+	if err != nil {
+		return nil, err
+	}
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /prepare/{job}", func(res http.ResponseWriter, r *http.Request) {
+		var env map[string]string
+		if json.NewDecoder(r.Body).Decode(&env) != nil || env["BUILDKITE_JOB_ID"] != r.PathValue("job") {
+			http.Error(res, "invalid job", http.StatusBadRequest)
+			return
+		}
+		ctx, cancel := context.WithTimeout(r.Context(), 2*time.Minute)
+		defer cancel()
+		if err := w.prepare(ctx, env); err != nil {
+			log.Printf("preparing %s: %v", r.PathValue("job"), err)
+			http.Error(res, "job rejected", http.StatusForbidden)
+		}
+	})
+	srv := &http.Server{Handler: mux, ReadTimeout: 5 * time.Second}
+	go func() {
+		if err := srv.Serve(l); err != http.ErrServerClosed {
+			log.Printf("serving worker socket: %v", err)
+		}
+	}()
+	return srv, nil
+}
+
+func (w *worker) prepare(ctx context.Context, env map[string]string) error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	pack := filepath.Join(w.home, "checkout.pack")
+	plan := filepath.Join(w.home, "parent")
+	for _, path := range []string{plan, pack} {
+		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+	}
+	m := w.projects[env["BUILDKITE_PIPELINE_ID"]]
+	if m != nil && (m.TokenFile != "" || (env["BUILDKITE_PULL_REQUEST"] == "false" && env["BUILDKITE_TAG"] == "")) {
+		start := time.Now()
+		base, err := m.snapshot(ctx, env, pack)
+		if err != nil {
+			return err
+		}
+		if base != "" {
+			log.Printf("snapshot %s %.12s in %s", m.Repository, env["BUILDKITE_COMMIT"], time.Since(start).Round(time.Millisecond))
+		}
+	}
+	return os.WriteFile(plan, []byte("base\n"), 0600)
+}
