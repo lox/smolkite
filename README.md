@@ -129,7 +129,9 @@ single-job servers that permit unscoped writes.
 ### Configure a repository
 
 On a persistent cache worker, both repository files are optional. A normal
-Buildkite command works without either. To put tools on the command's PATH
+Buildkite command works without either. For private GitHub repositories or
+jobs that only need one commit, [enable local checkout](docs/projects.md).
+To put tools on the command's PATH
 and run setup in the guest, add `.buildkite/smolkite.yml`:
 
 ```yaml
@@ -191,7 +193,8 @@ scopes. Match its fallback to the pipeline's default branch. The host signs
 requests under the pipeline UUID and a hash of the branch from the agent's
 job JSON. Reads may fall back to that pipeline's default branch; writes stay
 on the current branch. PRs and tags get no archive or compiled-object grant.
-The worker trusts Buildkite's branch label, not commit ancestry. Restrict
+Only [local checkouts](docs/projects.md) check commit ancestry on the host.
+Other workers trust Buildkite's branch label for cache access. Restrict
 manual builds to trusted operators. Each executor needs its own Smolkite
 process, private socket and HOME. Never share a socket across workers.
 

@@ -13,6 +13,7 @@ steps:
       - go test -race ./...
       - bash scripts/build
       - bin/smolkite --help
+      - bash scripts/test-checkout
       - buildkite-agent pipeline upload --dry-run .buildkite/kvm.yml
       - tar -czf bin/smolkite-linux-amd64.tar.gz -C bin smolkite buildkite-agent content-cache
     artifact_paths: bin/smolkite-linux-amd64.tar.gz

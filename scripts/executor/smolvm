@@ -1,0 +1,17 @@
+#!/bin/sh
+set -eu
+# Only intercept the pinned executor's branch call. All other CLI operations,
+# including signals and cleanup, go straight to the real runtime.
+scripts=$(dirname "$0")/..
+runtime=$scripts/../bin/runtime/smolvm
+if [ "$1" = machine ] && [ "$2" = branch ]; then
+  test "$#" = 6 && test "$3" = --from && test "$4" = smolkite && test "$5" = --name || exit 2
+  read -r parent < "$HOME/parent"
+  "$runtime" machine branch --from "$parent" --name "$6"
+  if [ -f "$HOME/checkout.pack" ]; then
+    hooks=$(cd "$scripts/hooks" && pwd -P)
+    "$runtime" machine cp "$HOME/checkout.pack" "$6:$hooks/checkout.pack"
+  fi
+else
+  exec "$runtime" "$@"
+fi

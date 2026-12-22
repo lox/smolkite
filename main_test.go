@@ -82,7 +82,7 @@ esac
 			if tc.name == "worker" || tc.name == "public" {
 				job, queue = "", "ovh"
 			}
-			err := run(t.Context(), dir, job, queue, token, tc.github, tc.name == "public", 0)
+			err := run(t.Context(), dir, options{job: job, queue: queue, token: token, github: tc.github, public: tc.name == "public"})
 			if (err != nil) != (tc.fail != "") {
 				t.Fatalf("unexpected error: %v", err)
 			}
