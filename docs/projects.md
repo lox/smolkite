@@ -4,7 +4,7 @@ Add `checkout: snapshot` to `.buildkite/smolkite.yml` on jobs that only need
 the selected commit. Git sees a shallow checkout. Use the normal checkout
 for jobs that compare branches, need tags or use submodules or Git LFS.
 
-On a [persistent cache worker](../README.md#run-a-persistent-worker), add
+On a [persistent cache worker](workers.md#run-a-persistent-cache-worker), add
 `--projects /etc/smolkite/projects.json`. The file maps Buildkite pipeline
 UUIDs to GitHub repositories. Only the operator can change it. For example:
 
