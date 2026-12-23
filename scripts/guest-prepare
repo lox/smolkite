@@ -10,5 +10,7 @@ git checkout -q --detach "$1"
 MISE_TRUSTED_CONFIG_PATHS="$dir" smolkite-setup prepare
 cd /
 rm -rf "$dir" /tmp/prepare.pack
-touch /tmp/smolkite-prepared
+# SmolVM clears the image workload's /tmp on restart.
+mkdir -p /opt/smolkite
+touch /opt/smolkite/prepared
 sync

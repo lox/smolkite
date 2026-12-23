@@ -1,6 +1,6 @@
 #!/bin/sh
 set -eu
-if [ -f /tmp/smolkite-prepared ]; then
+if [ -f /opt/smolkite/prepared ]; then
   echo 'Smolkite: using the prepared environment instead of cache archives'
   exit 0
 fi

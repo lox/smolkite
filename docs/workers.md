@@ -30,7 +30,8 @@ trusted build initiators.
 Without that flag, `--github` limits guests to `github.com` and
 `dl-cdn.alpinelinux.org`. Persistent cache workers also allow
 `agent-edge.buildkite.com` and `agent.buildkite.com` for registry calls.
-In this mode mise runs offline.
+In this mode mise runs offline and the worker rejects project maps with
+[OCI images](projects.md#use-a-project-image).
 
 ## Leave room for the next job
 
@@ -67,8 +68,11 @@ The cgroup limit remains essential.
 
 Between jobs, the worker evicts the least recently used project and its
 mirror first until both disk thresholds hold or only the base remains.
-If a new preparation is too large to keep, the job still gets its verified
-checkout. Branch builds can fall back to archive caching; PRs cannot.
+An image project can keep two disks: one prepared and one clean. Only one
+project VM runs at a time alongside the Alpine base and the current job.
+If eviction removes the selected parent, Alpine jobs can use the base with
+their verified checkout. Image jobs fail rather than switch distributions.
+Branch builds can fall back to archive caching; PRs cannot.
 Allow extra space for in-flight writes. Garage and the download cache have
 separate limits.
 

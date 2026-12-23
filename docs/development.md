@@ -26,6 +26,47 @@ resolve `github.com` but not `example.com`.
 Run `bash scripts/test-checkout` after building to test snapshot checkout
 verification with local Git fixtures, without booting a VM.
 
+## Validate a project
+
+Commit `checkout: snapshot` and a [prepare recipe](projects.md#prepare-tools-and-dependencies-once)
+in the project's `.buildkite/smolkite.yml`. Use a trusted local checkout and
+a test command that's safe to run four times. Smolkite runs the real agent
+against a local API, without a Buildkite token, live queue or shared caches.
+It runs the command you pass, without pipeline plugins or step environment.
+
+For Alpine, bundle the tools first. By default the guest can reach GitHub
+and the Alpine package mirror. Add `--public-network` if it needs other sites.
+
+```sh
+bash scripts/guest-tools
+bin/smolkite --validate ../widgets --command '.buildkite/check'
+```
+
+For a [project image](projects.md#use-a-project-image), set `CI_IMAGE` to
+the full digest-pinned registry reference. Approve the recipe's alias for
+this run only. This skips the Alpine bundle and requires public networking.
+
+```sh
+bin/smolkite --validate ../web --public-network --allow-image "ci=$CI_IMAGE" \
+  --command 'bun install --frozen-lockfile && bun run check'
+```
+
+Every job checks out the same committed `HEAD` as a simulated pull request.
+Smolkite changes only the comparison branch in a temporary Git repository:
+
+| Phase | What a pass means |
+| --- | --- |
+| `cold` | The command works with no prepared files. |
+| `prepare` | The recipe builds a parent and the job uses a fresh copy. |
+| `warm` | Another commit with identical inputs reuses that parent. |
+| `invalidation` | Changing the first declared input forces a clean job without editing your lockfile. |
+
+Look for four `validate: … passed` lines and exit status 0. The times include
+agent startup, checkout, the command and cleanup of each child. They exclude
+initial Alpine setup and live Buildkite scheduling. Smolkite stops on the
+first failure. An unexpected checkout, missing preparation, leftover child
+or failed cleanup also makes validation fail.
+
 ## Test caches and guest hooks
 
 Run `bash scripts/smoke-cache` after building the binaries and installing the

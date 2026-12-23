@@ -59,20 +59,22 @@ caches:
     target_paths: [/tmp/mise-cache]
 ```
 
-On the generic VM, guest hooks restore before tool installation and save
+On clean branch builds, guest hooks restore before tool installation and save
 after a successful command. Do not also invoke `garage-cache` in the pipeline. Cache only
 job-private paths, never credentials. The optional mise download cache saves
 bandwidth, but mise can still contact upstream to revalidate a download.
-`/opt/mise` contains the preinstalled tools and must not be replaced.
+On Alpine, `/opt/mise` contains the preinstalled tools and must not be replaced.
 
 [Prepared VMs](projects.md#prepare-tools-and-dependencies-once) skip archive
-restore and save. Keep the archive configuration for jobs that fall back to
-the generic VM.
+restore and save. Keep the archive configuration for branch jobs that fall
+back to a clean VM. Include the toolchain or image version in the cache key
+if changing images would make the cached files incompatible.
 
 ## Store Buildkite archives in Garage
 
-The example deployment uses four vCPUs, 2 GiB guest RAM and an 8 GiB overlay. The
-example worker and its guests share a 5 GiB systemd limit. Garage runs separately.
+The example deployment uses four vCPUs and 2 GiB RAM per guest. Alpine uses
+an 8 GiB overlay; image guests use 8 GiB of storage for layers and writes.
+The worker and its guests share a 5 GiB systemd limit. Garage runs separately.
 Install Garage v2.6.0 at `/opt/smolkite/garage`. Use a root-only
 `/etc/smolkite/garage.toml` with a fresh RPC secret, single-node replication,
 SQLite and `meta` and `data` under `/var/lib/smolkite-garage`. Bind S3 to

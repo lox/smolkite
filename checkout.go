@@ -19,23 +19,38 @@ import (
 )
 
 type project struct {
-	Repository string `json:"repository"`
-	Branch     string `json:"branch"`
-	TokenFile  string `json:"token_file"`
+	Repository string            `json:"repository"`
+	Branch     string            `json:"branch"`
+	TokenFile  string            `json:"token_file"`
+	Images     map[string]string `json:"images"`
 }
 
 type mirror struct {
 	project
-	dir, remote string
-	parent      *generation
-	used        time.Time
+	dir, remote   string
+	parent, clean *generation
+	used          time.Time
 }
 
 var (
 	repository = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9_-][A-Za-z0-9._-]*$`)
 	commitID   = regexp.MustCompile(`^[a-f0-9]{40}$`)
 	pullNumber = regexp.MustCompile(`^[1-9][0-9]*$`)
+	imageName  = regexp.MustCompile(`^[a-z][a-z0-9_-]{0,62}$`)
+	imageRef   = regexp.MustCompile(`^([a-z0-9]+(-[a-z0-9]+)*\.)+[a-z0-9]+(:[0-9]+)?(/[a-z0-9]+(([._]|__|-+)[a-z0-9]+)*)+@sha256:[a-f0-9]{64}$`)
+	errImage   = errors.New("image requires checkout: snapshot and a name approved for this pipeline")
 )
+
+func (p project) checkImages() error {
+	for name, ref := range p.Images {
+		// SmolVM also accepts local paths, archives and stdin. Only an explicit
+		// registry and digest in the operator's map can reach --image.
+		if !imageName.MatchString(name) || !imageRef.MatchString(ref) {
+			return fmt.Errorf("invalid image %q: expected a short name and registry/repository@sha256:digest", name)
+		}
+	}
+	return nil
+}
 
 func readProjects(path, root string) (map[string]*mirror, error) {
 	f, err := os.Open(path)
@@ -56,6 +71,9 @@ func readProjects(path, root string) (map[string]*mirror, error) {
 	for id, p := range projects {
 		if !pipelineID.MatchString(id) || !repository.MatchString(p.Repository) || strings.HasSuffix(p.Repository, ".git") || p.Branch == "" || (p.TokenFile != "" && !filepath.IsAbs(p.TokenFile)) {
 			return nil, fmt.Errorf("invalid project %q: expected a pipeline UUID, owner/repo, branch and optional absolute token_file", id)
+		}
+		if err := p.checkImages(); err != nil {
+			return nil, fmt.Errorf("project %q: %w", id, err)
 		}
 		result[id] = &mirror{project: p, dir: filepath.Join(root, id), remote: "https://github.com/" + p.Repository + ".git"}
 	}
@@ -118,11 +136,15 @@ func (p project) matchesRepo(url string) bool {
 	return repo == "git@github.com:"+p.Repository || repo == "https://github.com/"+p.Repository
 }
 
-func (m *mirror) snapshot(ctx context.Context, env map[string]string, dest string) (string, error) {
+type snapshot struct {
+	base, image string
+}
+
+func (m *mirror) snapshot(ctx context.Context, env map[string]string, dest string) (snapshot, error) {
 	branch, sha := env["BUILDKITE_BRANCH"], env["BUILDKITE_COMMIT"]
 	if !m.matchesRepo(env["BUILDKITE_REPO"]) || env["BUILDKITE_PIPELINE_DEFAULT_BRANCH"] != m.Branch ||
 		env["BUILDKITE_TAG"] != "" || !commitID.MatchString(sha) {
-		return "", errors.New("snapshot requires the configured repository, default branch and full commit ID")
+		return snapshot{}, errors.New("snapshot requires the configured repository, default branch and full commit ID")
 	}
 	pr := env["BUILDKITE_PULL_REQUEST"]
 	if pr == "false" {
@@ -134,12 +156,12 @@ func (m *mirror) snapshot(ctx context.Context, env map[string]string, dest strin
 			branch == m.Branch || env["BUILDKITE_PULL_REQUEST_BASE_BRANCH"] != m.Branch ||
 			(!m.matchesRepo(source) && strings.TrimSuffix(source, ".git") != "git://github.com/"+m.Repository) ||
 			env["BUILDKITE_REFSPEC"] != "" || (merge != "" && merge != "false") {
-			return "", errors.New("expected a same-repository GitHub PR head on a public project")
+			return snapshot{}, errors.New("expected a same-repository GitHub PR head on a public project")
 		}
 	}
 	base, err := m.fetch(ctx, branch, pr)
 	if err != nil {
-		return "", err
+		return snapshot{}, err
 	}
 	if pr != "" {
 		// GitHub publishes pull refs for forks too. The agent skips branch
@@ -147,7 +169,7 @@ func (m *mirror) snapshot(ctx context.Context, env map[string]string, dest strin
 		for _, ref := range []string{"job", "pull"} {
 			tip, err := m.tip(ctx, ref)
 			if err != nil || tip != sha {
-				return "", errors.New("commit must match both the source branch and PR head")
+				return snapshot{}, errors.New("commit must match both the source branch and PR head")
 			}
 		}
 	} else {
@@ -157,24 +179,25 @@ func (m *mirror) snapshot(ctx context.Context, env map[string]string, dest strin
 		}
 		kind, err := m.git(ctx, "cat-file", "-t", sha).Output()
 		if err != nil || string(kind) != "commit\n" || m.git(ctx, "merge-base", "--is-ancestor", sha, tip).Run() != nil {
-			return "", errors.New("commit not on the requested branch")
+			return snapshot{}, errors.New("commit not on the requested branch")
 		}
 	}
 	config, err := m.config(ctx, sha)
 	if err != nil {
-		return "", err
+		return snapshot{}, err
 	}
 	if config.Checkout == "" && m.TokenFile == "" {
-		return "", nil // A public commit from before the project opted in.
+		return snapshot{}, nil // A public commit from before the project opted in.
 	}
 	if config.Checkout != "snapshot" {
-		return "", errors.New("mapped project requires checkout: snapshot in .buildkite/smolkite.yml")
+		return snapshot{}, errors.New("mapped project requires checkout: snapshot in .buildkite/smolkite.yml")
 	}
-	return base, m.pack(ctx, sha, dest)
+	return snapshot{base: base, image: config.Image}, m.pack(ctx, sha, dest)
 }
 
 type projectConfig struct {
 	Checkout string
+	Image    string
 	Prepare  *struct{ Inputs []string }
 }
 
@@ -194,6 +217,9 @@ func (m *mirror) config(ctx context.Context, sha string) (projectConfig, error) 
 	data, err := m.git(ctx, "cat-file", "blob", object).Output()
 	if err != nil || yaml.Unmarshal(data, &config) != nil {
 		return config, errors.New("cannot read .buildkite/smolkite.yml")
+	}
+	if config.Image != "" && (config.Checkout != "snapshot" || m.Images[config.Image] == "") {
+		return config, errImage
 	}
 	return config, nil
 }

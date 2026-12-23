@@ -17,7 +17,8 @@ import (
 
 // A worker has one serial agent. Its control socket is never mounted in a VM.
 type worker struct {
-	home                   string
+	home, bin              string
+	validating             bool
 	projects               map[string]*mirror
 	machine                func(context.Context, ...string) *exec.Cmd
 	mu                     sync.Mutex
@@ -66,25 +67,32 @@ func (w *worker) prepare(ctx context.Context, env map[string]string) error {
 			return err
 		}
 	}
-	parent := "base"
+	parent, image := "base", ""
 	m := w.projects[env["BUILDKITE_PIPELINE_ID"]]
 	if m != nil && (m.TokenFile != "" || env["BUILDKITE_TAG"] == "") {
 		start := time.Now()
 		m.used = start
-		base, err := m.snapshot(ctx, env, pack)
+		snap, err := m.snapshot(ctx, env, pack)
 		if err != nil {
-			if m.TokenFile != "" || env["BUILDKITE_PULL_REQUEST"] == "false" {
+			if w.validating || m.TokenFile != "" || env["BUILDKITE_PULL_REQUEST"] == "false" || errors.Is(err, errImage) {
 				return err
 			}
 			// Public PRs could already run with an ordinary guest checkout.
 			log.Printf("%s: using ordinary PR checkout: %v", m.Repository, err)
-		} else if base != "" {
+		} else if snap.base != "" {
+			image = snap.image
 			sha := env["BUILDKITE_COMMIT"]
 			log.Printf("snapshot %s %.12s in %s", m.Repository, sha, time.Since(start).Round(time.Millisecond))
-			parent, err = w.selectParent(ctx, m, base, sha, time.Now())
+			parent, err = w.selectParent(ctx, m, snap.base, sha, time.Now())
 			if err != nil {
-				log.Printf("%s: using base: %v", m.Repository, err)
+				log.Printf("%s: skipping preparation: %v", m.Repository, err)
 				parent = "base"
+			}
+			if parent == "base" && image != "" {
+				parent, err = w.cleanImage(ctx, m, image)
+				if err != nil {
+					return err
+				}
 			}
 		}
 	}
@@ -94,7 +102,10 @@ func (w *worker) prepare(ctx context.Context, env map[string]string) error {
 	if err := w.trim(ctx); err != nil {
 		return err
 	}
-	if m != nil && m.parent == nil {
+	if m != nil && m.parent == nil && m.clean == nil {
+		if image != "" {
+			return errors.New("requested image exceeds worker disk budget")
+		}
 		parent = "base" // An oversized preparation was itself the last victim.
 	}
 	return os.WriteFile(plan, []byte(parent+"\n"), 0600)

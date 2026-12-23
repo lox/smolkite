@@ -54,6 +54,57 @@ VM. It gets no pack or prepared files. A verified PR gets its own checkout
 and can use a copy of the default branch VM when the inputs below match.
 PRs never read or write Buildkite cache archives, even on the generic VM.
 
+## Use a project image
+
+Alpine is the default. If your project needs glibc, a different toolchain or
+system packages, the operator can approve a Linux amd64 OCI image for that
+pipeline. Add `images` to its entry in the host project map. Replace the
+example reference with a registry hostname, repository and full SHA-256 digest:
+
+```json
+{
+  "11111111-2222-3333-4444-555555555555": {
+    "repository": "example/web",
+    "branch": "main",
+    "images": {
+      "ci": "ghcr.io/example/web-ci@sha256:<64 lowercase hex digits>"
+    }
+  }
+}
+```
+
+Use a trusted image that SmolVM can pull anonymously. The worker requires
+`--public-network` and still blocks private addresses. Restart the worker
+to change a pin. The repository selects a name from its own pipeline's map
+in `.buildkite/smolkite.yml`. Leave the Buildkite step's `image` field unset:
+the pinned executor only accepts a worker-selected parent.
+
+```yaml
+checkout: snapshot
+image: ci
+prepare:
+  inputs: [bun.lock, package.json]
+  commands:
+    - bun install --frozen-lockfile --ignore-scripts
+```
+
+This example expects Bun in the image. Keep `bun install --frozen-lockfile &&
+bun run check` in the job. The install populates `node_modules` in that job's
+checkout using the downloads in `/root/.bun`. SmolVM clears `/tmp` on image
+restart, so keep prepared files outside `/tmp` and the preparation checkout.
+
+Smolkite runs as root **inside the guest**, with `/root` as home, and replaces
+the image's startup command. Include `/bin/sh`, Bash, coreutils, Git, socat,
+wget, CA certificates and `/usr/bin/python3` with PyYAML. Keep `/usr/local/bin`
+on `PATH` for the agent and hooks. Include mise if the recipe uses it. Smolkite
+doesn't install the Alpine tool bundle in images.
+
+An image needs a verified snapshot. A missing approval, a failed pull or an
+unverified checkout requesting an image fails the job. If preparation fails,
+the inputs differ or you omit `prepare`, the job gets a clean copy of the
+same image. [Validate the recipe locally](development.md#validate-a-project)
+before routing builds to the worker.
+
 ## Prepare tools and dependencies once
 
 When many jobs spend time restoring the same files, prepare a VM from the
@@ -94,7 +145,7 @@ restarts the VM and checks the cache relay before using it again. A worker
 restart starts cold.
 
 Prepared jobs skip both archive restore and save. A different input on a
-topic branch, a missing input, or a failed preparation uses the generic VM
+topic branch, a missing input, or a failed preparation uses a clean VM
 and the usual `.buildkite/cache.yml` hooks for branch builds. `setup` still
 runs in every job. Preparation has a five-minute deadline. A failed Git
 verification rejects a mapped branch build. Malformed guest configuration

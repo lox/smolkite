@@ -10,22 +10,46 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 )
 
 type options struct {
 	job, queue, token, projects           string
+	validate, command, allowImage         string
 	github, public, reserveCgroup         bool
 	cachePort                             int
 	minMemoryMiB, minFreeGiB, maxStoreGiB uint64
 }
 
+func (opt options) valid(smoke bool) bool {
+	if opt.queue == "" && (opt.minMemoryMiB != 0 || opt.minFreeGiB != 0 || opt.reserveCgroup || opt.maxStoreGiB != 0 || opt.projects != "") {
+		return false
+	}
+	local := opt.job == "" && opt.queue == "" && opt.token == ""
+	if opt.validate != "" {
+		return !smoke && local && opt.cachePort == 0 && strings.TrimSpace(opt.command) != ""
+	}
+	if opt.command != "" || opt.allowImage != "" || opt.cachePort < 0 || opt.cachePort > 65535 || opt.cachePort != 0 && !opt.github {
+		return false
+	}
+	if smoke {
+		return local && !opt.public
+	}
+	return (opt.job != "") != (opt.queue != "") && filepath.IsAbs(opt.token) &&
+		(!opt.public || opt.queue != "" && opt.github) && (opt.projects == "" || opt.cachePort != 0) &&
+		(!opt.reserveCgroup || opt.minMemoryMiB != 0) && (opt.maxStoreGiB == 0 || opt.projects != "" && opt.maxStoreGiB < 1<<34)
+}
+
 func main() {
 	var opt options
 	smoke := flag.Bool("smoke", false, "run test jobs against a loopback API")
+	flag.StringVar(&opt.validate, "validate", "", "test a trusted local repository's committed HEAD cold, prepared, warm and with a changed input")
+	flag.StringVar(&opt.command, "command", "", "run this shell command in each validation job (requires --validate)")
+	flag.StringVar(&opt.allowImage, "allow-image", "", "approve one name=registry/repo@sha256:digest for --validate --public-network only")
 	flag.BoolVar(&opt.github, "github", false, "install Git and Go and allow guest access to github.com and dl-cdn.alpinelinux.org")
-	flag.BoolVar(&opt.public, "public-network", false, "allow public internet on a trusted queue, still blocking private and host addresses")
+	flag.BoolVar(&opt.public, "public-network", false, "allow public internet on a trusted queue or validation run, still blocking private and host addresses")
 	flag.IntVar(&opt.cachePort, "cache-port", 0, "host loopback port of a dedicated content-cache server (requires --github)")
 	flag.StringVar(&opt.job, "job", "", "acquire only this Buildkite job ID on the default queue")
 	flag.StringVar(&opt.queue, "queue", "", "run one persistent worker on this queue")
@@ -36,14 +60,7 @@ func main() {
 	flag.Uint64Var(&opt.minFreeGiB, "min-free-gib", 0, "drain below this much free space on the worker filesystem (requires --queue)")
 	flag.Uint64Var(&opt.maxStoreGiB, "max-store-gib", 0, "evict project parents and mirrors above this soft disk budget (requires --projects)")
 	flag.Parse()
-	local := *smoke && opt.job == "" && opt.queue == "" && opt.token == ""
-	single := opt.job != "" && opt.queue == ""
-	persistent := opt.queue != "" && opt.job == ""
-	live := !*smoke && (single || persistent) && filepath.IsAbs(opt.token)
-	if flag.NArg() != 0 || !(local || live) || opt.cachePort < 0 || opt.cachePort > 65535 || (opt.cachePort != 0 && !opt.github) ||
-		(!persistent && (opt.minMemoryMiB != 0 || opt.minFreeGiB != 0)) || (opt.reserveCgroup && opt.minMemoryMiB == 0) ||
-		(opt.maxStoreGiB != 0 && (opt.projects == "" || opt.maxStoreGiB >= 1<<34)) ||
-		(opt.public && (!persistent || !opt.github)) || (opt.projects != "" && (!persistent || opt.cachePort == 0)) {
+	if flag.NArg() != 0 || !opt.valid(*smoke) {
 		flag.Usage()
 		os.Exit(2)
 	}
@@ -66,7 +83,8 @@ func main() {
 func run(service context.Context, dir string, opt options) (result error) {
 	ctx, fail := context.WithCancelCause(service)
 	defer fail(nil)
-	github, public, cachePort, queue := opt.github, opt.public, opt.cachePort, opt.queue
+	validating := opt.validate != ""
+	github, public, cachePort, queue := opt.github || validating, opt.public, opt.cachePort, opt.queue
 	// A fresh HOME keeps both the executor and the parent in a private VM store.
 	home, err := os.MkdirTemp("", "smolkite-")
 	if err != nil {
@@ -78,13 +96,27 @@ func run(service context.Context, dir string, opt options) (result error) {
 	hooks := filepath.Join(scripts, "hooks")
 	parent, agentPath := "base", runtime
 	w := worker{
-		home: home, minFreeGiB: opt.minFreeGiB, storeBytes: opt.maxStoreGiB << 30,
+		home: home, bin: dir, validating: validating, minFreeGiB: opt.minFreeGiB, storeBytes: opt.maxStoreGiB << 30,
 		minMemoryMiB: opt.minMemoryMiB, reserveCgroup: opt.reserveCgroup,
 	}
-	if opt.projects != "" {
+	var trial *validation
+	if validating {
+		trial, err = newValidation(ctx, home, opt)
+		if err != nil {
+			return errors.Join(err, os.RemoveAll(home))
+		}
+		w.projects = map[string]*mirror{validationPipeline: trial.m}
+	} else if opt.projects != "" {
 		w.projects, err = readProjects(opt.projects, filepath.Join(home, "mirrors"))
 		if err != nil {
 			return errors.Join(err, os.RemoveAll(home))
+		}
+	}
+	if w.projects != nil {
+		for _, m := range w.projects {
+			if len(m.Images) != 0 && !public {
+				return errors.Join(errors.New("project images require --public-network"), os.RemoveAll(home))
+			}
 		}
 		parent, agentPath = "smolkite", filepath.Join(scripts, "executor")
 	}
@@ -97,7 +129,10 @@ func run(service context.Context, dir string, opt options) (result error) {
 		return cmd
 	}
 	machine := func(ctx context.Context, args ...string) *exec.Cmd {
-		return command(ctx, filepath.Join(runtime, "smolvm"), append([]string{"machine"}, args...)...)
+		cmd := command(ctx, filepath.Join(runtime, "smolvm"), append([]string{"machine"}, args...)...)
+		// Pull into the parent itself, without an extra seed VM and disk.
+		cmd.Env = append(cmd.Env, "SMOLVM_IMAGE_SEEDS=0")
+		return cmd
 	}
 	w.machine = machine
 	host := os.DirFS("/")
@@ -126,18 +161,19 @@ func run(service context.Context, dir string, opt options) (result error) {
 			return errors.Join(err, os.RemoveAll(home))
 		}
 		defer server.Close()
+	}
+	workerGuest := queue != "" && cachePort != 0 || validating
+	if cachePort != 0 || validating {
 		cpus, overlay := "2", "4"
-		if queue != "" {
+		if workerGuest {
 			cpus, overlay = "4", "8"
-			if !public {
+			if !public && !validating {
 				create = append(create, "--allow-host-pattern", "agent-edge.buildkite.com", "--allow-host-pattern", "agent.buildkite.com")
 			}
 		}
-		create = append(create, "--cpus", cpus, "--mem", "2048", "--storage", "4", "--overlay", overlay,
-			"--mount-socket", socket+":/run/content-cache.sock",
-			"--env", "GOPROXY=http://127.0.0.1:8080/goproxy",
-			"--env", "NPM_CONFIG_REGISTRY=http://127.0.0.1:8080/npm/")
-		if queue == "" {
+		create = append(create, "--cpus", cpus, "--mem", "2048", "--storage", "4", "--overlay", overlay)
+		create = append(create, w.cacheArgs()...)
+		if !workerGuest {
 			create = append(create, "--env", "GOCACHEPROG=/usr/local/bin/content-cache cacheprog --server http://127.0.0.1:8080")
 		} else {
 			create = append(create, "--env", "MISE_DATA_DIR=/opt/mise", "--env", "MISE_CACHE_DIR=/tmp/mise-cache")
@@ -153,13 +189,23 @@ func run(service context.Context, dir string, opt options) (result error) {
 	} else if github {
 		create = append(create, "--block-private", "--allow-host-pattern", "github.com", "--allow-host-pattern", "dl-cdn.alpinelinux.org")
 	}
-	if err := machine(ctx, create...).Run(); err != nil {
-		return errors.Join(fmt.Errorf("create parent: %w", err), os.RemoveAll(home))
+	// A validation run with a pinned image needs no Alpine machine or tool bundle.
+	hasBase := opt.allowImage == ""
+	if hasBase {
+		if err := machine(ctx, create...).Run(); err != nil {
+			return errors.Join(fmt.Errorf("create parent: %w", err), os.RemoveAll(home))
+		}
 	}
 	defer func() {
-		cleanup, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		cleanup, cancel := context.WithTimeout(context.Background(), time.Minute)
 		defer cancel()
-		err := machine(cleanup, "delete", "--name", "base", "--force", "--cascade").Run()
+		var err error
+		if hasBase {
+			err = machine(cleanup, "delete", "--name", "base", "--force", "--cascade").Run()
+		}
+		if w.projects != nil {
+			err = errors.Join(err, w.removeImages(cleanup))
+		}
 		if err == nil {
 			err = check(cleanup, 0)
 		}
@@ -177,52 +223,49 @@ func run(service context.Context, dir string, opt options) (result error) {
 	if github {
 		install := []string{"exec", "--name", "base", "--", "apk", "add", "--no-cache", "git"}
 		switch {
+		case workerGuest:
+			install = append(install, "bash", "build-base", "coreutils", "curl", "socat", "py3-yaml")
 		case cachePort == 0:
 			install = append(install, "go")
-		case queue != "":
-			install = append(install, "bash", "build-base", "coreutils", "curl", "socat", "py3-yaml")
 		default:
 			install = append(install, "go", "bash", "build-base", "coreutils", "nodejs", "npm", "socat")
 		}
 		setup = append(setup, install)
 		setup = append(setup, []string{"exec", "--name", "base", "--", "git", "config", "--system", "url.https://github.com/.insteadOf", "git@github.com:"})
 	}
-	if cachePort != 0 {
+	if cachePort != 0 || validating {
 		setup = append(setup, []string{"cp", "--mode", "755", filepath.Join(dir, "content-cache"), "base:/usr/local/bin/content-cache"})
-		if queue != "" {
-			// The executor passes the host's absolute BUILDKITE_HOOKS_PATH to
-			// bootstrap. Populate that path in the guest with guest hooks only.
+		if workerGuest {
+			setup = append(setup, w.guestScripts("base")...)
 			setup = append(setup,
-				[]string{"exec", "--name", "base", "--", "mkdir", "-p", hooks},
-				[]string{"cp", "--mode", "755", filepath.Join(scripts, "guest-hooks/pre-checkout"), "base:" + hooks + "/pre-checkout"},
-				[]string{"cp", "--mode", "755", filepath.Join(scripts, "guest-hooks/pre-command"), "base:" + hooks + "/pre-command"},
-				[]string{"cp", "--mode", "755", filepath.Join(scripts, "guest-hooks/post-command"), "base:" + hooks + "/post-command"},
-				[]string{"cp", "--mode", "755", filepath.Join(scripts, "guest-setup"), "base:/usr/local/bin/smolkite-setup"},
-				[]string{"cp", "--mode", "755", filepath.Join(scripts, "guest-prepare"), "base:/usr/local/bin/smolkite-prepare"},
-				[]string{"cp", "--mode", "755", filepath.Join(scripts, "garage-cache"), "base:/usr/local/bin/garage-cache"},
 				[]string{"cp", filepath.Join(dir, "guest-tools.tar.gz"), "base:/tmp/guest-tools.tar.gz"},
 				[]string{"exec", "--name", "base", "--", "sh", "-ec", "tar xzf /tmp/guest-tools.tar.gz -C / && rm /tmp/guest-tools.tar.gz && mise --version"})
 		}
 	}
 	setup = append(setup, []string{"cp", "--mode", "755", agent, "base:/usr/local/bin/buildkite-agent"})
-	if opt.projects != "" {
+	if w.projects != nil {
 		// Release the memory dirtied unpacking tools before preparing a project.
 		setup = append(setup, []string{"exec", "--name", "base", "--", "sync"},
 			[]string{"stop", "--name", "base"}, []string{"start", "--name", "base", "--branchable"})
 	}
 	if cachePort != 0 {
-		setup = append(setup, relay("base")...)
+		setup = append(setup, w.relay("base")...)
 	}
-	for _, args := range setup {
-		if err := machine(ctx, args...).Run(); err != nil {
-			return fmt.Errorf("machine %s: %w", args[0], err)
+	if hasBase {
+		for _, args := range setup {
+			if err := machine(ctx, args...).Run(); err != nil {
+				return fmt.Errorf("machine %s: %w", args[0], err)
+			}
 		}
 	}
-	if opt.projects != "" {
+	if w.projects != nil {
 		srv, err := w.serve()
 		if err != nil {
 			return err
 		}
+		defer srv.Close()
+	}
+	if opt.projects != "" {
 		idle, stop := context.WithCancel(ctx)
 		done := make(chan struct{})
 		go func() {
@@ -246,7 +289,6 @@ func run(service context.Context, dir string, opt options) (result error) {
 		}()
 		defer func() {
 			stop()
-			srv.Close()
 			<-done
 		}()
 	}
@@ -258,11 +300,11 @@ func run(service context.Context, dir string, opt options) (result error) {
 		}
 		if queue != "" {
 			args = append(args, "--queue", queue)
-			if cachePort != 0 {
-				args = append(args, "--hooks-path", hooks, "--experiment", "post-bootstrap-hook")
-			}
 		} else {
 			args = append(args, "--acquire-job", id, "--reflect-exit-status", "--tags", "queue=default")
+		}
+		if workerGuest {
+			args = append(args, "--hooks-path", hooks, "--experiment", "post-bootstrap-hook")
 		}
 		if github {
 			args = append(args, "--no-pty", "--no-git-submodules", "--no-ssh-keyscan")
@@ -270,7 +312,7 @@ func run(service context.Context, dir string, opt options) (result error) {
 		args = append(args, extra...)
 		start := func(session context.Context) error {
 			cmd := command(session, agent, args...)
-			if opt.projects != "" {
+			if w.projects != nil {
 				cmd.Env = append(cmd.Env, "SMOLKITE_WORKER=1")
 			}
 			cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGTERM) }
@@ -286,6 +328,9 @@ func run(service context.Context, dir string, opt options) (result error) {
 			return w.supervise(ctx, warm, start)
 		}
 		return start(ctx)
+	}
+	if trial != nil {
+		return trial.run(ctx, &w, launch, opt.command)
 	}
 	if opt.token != "" {
 		if err := launch(opt.job, "--token", "file://"+opt.token); err != nil {
@@ -311,15 +356,4 @@ func run(service context.Context, dir string, opt options) (result error) {
 		}
 	}
 	return nil
-}
-
-func relay(name string) [][]string {
-	return [][]string{
-		{"exec", "--name", name, "--detach", "--", "socat", "TCP4-LISTEN:8080,bind=127.0.0.1,reuseaddr,fork", "UNIX-CONNECT:/run/content-cache.sock"},
-		{"exec", "--name", name, "--", "sh", "-ec", `for i in 1 2 3 4 5; do
-  wget -T 2 -qO /dev/null http://127.0.0.1:8080/health && exit 0
-  sleep 0.2
-done
-echo 'content-cache unavailable' >&2; exit 1`},
-	}
 }

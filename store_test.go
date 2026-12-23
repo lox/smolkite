@@ -70,14 +70,15 @@ func TestStoreBudget(t *testing.T) {
 
 func TestRecoverAbandonedMachines(t *testing.T) {
 	w := worker{home: t.TempDir(), projects: map[string]*mirror{
-		"a": {parent: &generation{name: "parent-a"}},
-		"b": {parent: &generation{name: "parent-b"}},
+		"a": {parent: &generation{name: "parent-a"}, clean: &generation{name: "parent-cold-a"}},
+		"b": {parent: &generation{name: "parent-b"}, clean: &generation{name: "parent-cold-b"}},
 	}}
 	var deleted []string
 	w.machine = func(ctx context.Context, args ...string) *exec.Cmd {
 		switch args[0] {
 		case "ls":
-			return exec.CommandContext(ctx, "echo", `[{"name":"base","state":"running"},{"name":"parent-b","state":"stopped"},{"name":"bk-crashed"},{"name":"parent-unfinished"}]`)
+			return exec.CommandContext(ctx, "echo", `[{"name":"base","state":"running"},{"name":"parent-b","state":"stopped"},
+				{"name":"parent-cold-a","state":"stopped"},{"name":"bk-crashed"},{"name":"parent-unfinished"}]`)
 		case "delete":
 			deleted = append(deleted, args[2])
 			return exec.CommandContext(ctx, "true")
@@ -91,6 +92,9 @@ func TestRecoverAbandonedMachines(t *testing.T) {
 	}
 	if strings.Join(deleted, ",") != "bk-crashed,parent-unfinished" || w.projects["a"].parent != nil || w.projects["b"].parent == nil || !w.projects["b"].parent.stopped {
 		t.Fatalf("wrong inventory after deleting %v", deleted)
+	}
+	if w.projects["b"].clean != nil || w.projects["a"].clean == nil || !w.projects["a"].clean.stopped {
+		t.Fatal("missing or stopped clean images were not reconciled")
 	}
 	w.machine = func(ctx context.Context, args ...string) *exec.Cmd {
 		return exec.CommandContext(ctx, "echo", `[{"name":"base","state":"stopped"}]`)

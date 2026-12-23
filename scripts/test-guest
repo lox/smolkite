@@ -19,7 +19,7 @@ setup: |
   node --version >> version
 YAML
 BUILDKITE_COMMAND='go version > actual && node --version >> actual && cmp version actual' buildkite-agent bootstrap
-for invalid in 'network: host' 'mise: go' 'setup: exit 17' 'prepare: {}' 'checkout: remote'; do
+for invalid in 'network: host' 'mise: go' 'setup: exit 17' 'prepare: {}' 'checkout: remote' '{checkout: snapshot, image: web}'; do
   echo "$invalid" > "$config"
   if BUILDKITE_COMMAND='touch unexpected' buildkite-agent bootstrap; then
     echo "accepted $invalid" >&2

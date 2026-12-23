@@ -40,10 +40,12 @@ func (w *worker) reconcile(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	live := make(map[string]*mirror)
+	live := make(map[string]*generation)
 	for _, m := range w.projects {
-		if m.parent != nil {
-			live[m.parent.name] = m
+		for _, p := range []*generation{m.parent, m.clean} {
+			if p != nil {
+				live[p.name] = p
+			}
 		}
 	}
 	var base bool
@@ -52,7 +54,7 @@ func (w *worker) reconcile(ctx context.Context) error {
 		case vm.Name == "base":
 			base = vm.State == "running"
 		case live[vm.Name] != nil:
-			live[vm.Name].parent.stopped = vm.State != "running"
+			live[vm.Name].stopped = vm.State != "running"
 			delete(live, vm.Name)
 		case strings.HasPrefix(vm.Name, "bk-") || strings.HasPrefix(vm.Name, "parent-"):
 			log.Printf("removing abandoned VM %s", vm.Name)
@@ -66,10 +68,30 @@ func (w *worker) reconcile(ctx context.Context) error {
 	if !base {
 		return errors.New("base VM is not running")
 	}
-	for _, m := range live {
-		m.parent = nil
+	for _, m := range w.projects {
+		if m.parent != nil && live[m.parent.name] != nil {
+			m.parent = nil
+		}
+		if m.clean != nil && live[m.clean.name] != nil {
+			m.clean = nil
+		}
 	}
 	return nil
+}
+
+// Image machines are independent roots, not descendants of the Alpine base.
+// Sweep the private inventory on shutdown, including interrupted preparations.
+func (w *worker) removeImages(ctx context.Context) error {
+	machines, err := w.machines(ctx)
+	if err != nil {
+		return err
+	}
+	for _, vm := range machines {
+		if strings.HasPrefix(vm.Name, "parent-") {
+			err = errors.Join(err, w.machine(ctx, "delete", "--name", vm.Name, "--force", "--cascade").Run())
+		}
+	}
+	return err
 }
 
 func freeGiB(path string) (uint64, error) {
@@ -121,9 +143,11 @@ func (w *worker) trim(ctx context.Context) error {
 			return err
 		}
 		log.Printf("evicting %s to recover disk space", m.Repository)
-		if m.parent != nil {
-			if err := w.discard(ctx, m); err != nil {
-				return err
+		for _, p := range []*generation{m.parent, m.clean} {
+			if p != nil {
+				if err := w.discard(ctx, m, p); err != nil {
+					return err
+				}
 			}
 		}
 		if err := os.RemoveAll(m.dir); err != nil {

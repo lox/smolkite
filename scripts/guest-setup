@@ -12,10 +12,19 @@ try:
         config = yaml.safe_load(f)
 except yaml.YAMLError as err:
     sys.exit(f'{path}: {err}')
-if not isinstance(config, dict) or config.keys() - {'mise', 'setup', 'checkout', 'prepare'}:
-    sys.exit(f'{path}: expected only mise, setup, checkout and prepare keys')
+if not isinstance(config, dict) or config.keys() - {'mise', 'setup', 'checkout', 'prepare', 'image'}:
+    sys.exit(f'{path}: expected only mise, setup, checkout, prepare and image keys')
 if 'checkout' in config and config['checkout'] != 'snapshot':
     sys.exit(f'{path}: expected checkout: snapshot')
+if 'image' in config:
+    # Ordinary checkouts (including unverified PRs) have no host-selected image.
+    try:
+        with open('/opt/smolkite/image') as f:
+            image = f.read().strip()
+    except FileNotFoundError:
+        sys.exit(f'{path}: image requires a verified snapshot on an approved worker')
+    if config.get('checkout') != 'snapshot' or config['image'] != image:
+        sys.exit(f'{path}: requested image does not match the worker selection')
 preparing = sys.argv[1:] == ['prepare']
 if preparing or 'prepare' in config:
     recipe = config.get('prepare')
@@ -34,7 +43,7 @@ if not isinstance(setup, str):
 
 try:
     if tools:
-        if not os.path.exists('/tmp/smolkite-prepared'):
+        if not os.path.exists('/opt/smolkite/prepared'):
             subprocess.run(['mise', 'install', *tools], stdout=sys.stderr, check=True)
         bins = subprocess.check_output(['mise', 'bin-paths', *tools], text=True).splitlines()
         print(os.pathsep.join(bins))

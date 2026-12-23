@@ -68,6 +68,16 @@ if nslookup example.com; then
 fi
 ` + command
 	}
+	start := time.Now()
+	if err := loopbackJob(launch, env, want, fmt.Sprintf("smoke-x86_64-%d", want)); err != nil {
+		return err
+	}
+	fmt.Printf("smoke: CLI exit %d, API exit %d, elapsed %s\n", want, want, time.Since(start).Round(time.Millisecond))
+	return nil
+}
+
+func loopbackJob(launch func(string, ...string) error, env map[string]string, want int, marker string) error {
+	id := env["BUILDKITE_JOB_ID"]
 	var mu sync.Mutex
 	var logs bytes.Buffer
 	var finish struct {
@@ -109,7 +119,6 @@ fi
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(response)
 	}))
-	start := time.Now()
 	err := launch(id, "--endpoint", server.URL+"/", "--token", "synthetic-registration", "--ping-mode", "poll-only")
 	server.Close()
 	code := 0
@@ -120,9 +129,8 @@ fi
 		}
 		code = exit.ExitCode()
 	}
-	if code != want || finish.Status != strconv.Itoa(want) || !bytes.Contains(logs.Bytes(), fmt.Appendf(nil, "smoke-x86_64-%d", want)) {
-		return fmt.Errorf("expected exit %d and guest marker, got CLI %d, API %q, logs %q", want, code, finish.Status, logs.String())
+	if code != want || finish.Status != strconv.Itoa(want) || !bytes.Contains(logs.Bytes(), []byte(marker)) {
+		return fmt.Errorf("expected exit %d and guest marker, got CLI %d, API %q, logs:\n%s", want, code, finish.Status, logs.String())
 	}
-	fmt.Printf("smoke: CLI exit %d, API exit %s, elapsed %s\n", code, finish.Status, time.Since(start).Round(time.Millisecond))
 	return nil
 }

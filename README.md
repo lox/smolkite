@@ -1,8 +1,10 @@
 # Smolkite
 
-Smolkite runs each Buildkite job in a fresh Linux microVM on your own hardware. A worker boots Linux once, installs the build tools and uses [SmolVM](https://github.com/smol-machines/smolvm) to fork a copy of the running machine for each job.
+Smolkite runs each Buildkite job in a fresh Linux microVM on your own hardware. A worker can install your tools and download dependencies once, then use [SmolVM](https://github.com/smol-machines/smolvm) to give each job its own copy of that machine.
 
 The Buildkite agent streams logs back to Buildkite and deletes the copy when the job ends, even on failure. If a test crashes while its web server is listening on port 3000, the next job still gets port 3000.
+
+Keep your usual build command. Start with Alpine or [use an approved OCI image](docs/projects.md#use-a-project-image) if your project needs another distribution, a particular compiler or a browser.
 
 Smolkite uses an [experimental Buildkite agent executor](https://github.com/buildkite/agent/pull/4843). **Run trusted jobs only.** A job can send any secret it can read to any host it can reach.
 
@@ -26,6 +28,8 @@ smoke: CLI exit 42, API exit 42, elapsed ...
 ```
 
 The first job leaves a file in `/tmp`. The second checks that it didn't inherit the file, then exits `42` deliberately to test failure reporting. The smoke test itself should exit `0`.
+
+Before moving a pipeline, [try your project's preparation recipe](docs/development.md#validate-a-project) with `--validate`. It runs your command cold, prepares a VM, checks that a second job reuses it and changes one input to make sure the next job starts clean.
 
 ## Run a Buildkite pipeline
 
@@ -65,7 +69,7 @@ setup: |
 
 Setup runs inside the job's VM. The build command sees the installed files, but shell exports from setup don't carry over.
 
-Use [`.buildkite/cache.yml`](docs/caching.md#cache-buildkite-archives) to reuse compiled packages across jobs. The generic VM restores archives before setup and saves them after a successful command. [Prepared VMs](docs/projects.md#prepare-tools-and-dependencies-once) skip the transfer. Never cache credentials.
+Use [`.buildkite/cache.yml`](docs/caching.md#cache-buildkite-archives) to reuse compiled packages across branch builds. A clean VM restores archives before setup and saves them after a successful command. [Prepared VMs](docs/projects.md#prepare-tools-and-dependencies-once) skip the transfer. Never cache credentials.
 
 ## Documentation
 
