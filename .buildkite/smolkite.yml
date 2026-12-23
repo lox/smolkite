@@ -1,0 +1,12 @@
+checkout: snapshot
+mise: [go@1.27.3]
+prepare:
+  inputs: [go.mod, go.sum]
+  commands:
+    - |
+      export GOCACHE=/tmp/objects GOTOOLCHAIN=local GOFLAGS=-trimpath GOMAXPROCS=4
+      go vet ./...
+      go test -race -run '^$' ./...
+setup: |
+  mkdir -p bin
+  ln -s /usr/local/bin/buildkite-agent bin/buildkite-agent

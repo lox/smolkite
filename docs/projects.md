@@ -82,3 +82,13 @@ topic branch, a missing input, or a failed preparation uses the generic VM
 and the usual `.buildkite/cache.yml` hooks. `setup` still runs in every job.
 Preparation has a five-minute deadline. A failed Git verification still
 rejects the job, and malformed guest configuration still fails setup.
+
+## Run Smolkite's own tests in a VM
+
+Map the Smolkite pipeline on a public-network `ovh` worker with curl in
+the guest. Set `SMOLKITE_CI=1` on a default-branch build. The [recipe](../.buildkite/smolkite.yml)
+warms the Go compiler cache. The [job](../.buildkite/pipeline.yml) checks
+for a single-commit checkout, runs vet and the race suite, then tests the
+guest's agent with a second local checkout. Pull requests, merge queues and
+tags stay on Hosted. Hosted always builds the binaries, so you can still
+ship a fix if the worker is offline.
