@@ -19,7 +19,7 @@ Environment=TMPDIR=%C/sk-vms%i/run
 ExecStartPre=/usr/bin/rm -rf -- %C/sk-vms%i/run
 ExecStartPre=/usr/bin/mkdir -m 0700 %C/sk-vms%i/run
 ExecStart=/opt/smolkite/current/bin/smolkite --queue ovh --github --public-network --cache-port 18134 --token-file %d/agent-token \
-  --projects %d/projects.json --max-store-gib 12 --min-free-gib 516 --min-memory-mib 9216
+  --projects %d/projects.json --max-store-gib 12 --min-free-gib 516 --min-memory-mib 4096 --reserve-cgroup-headroom
 KillMode=mixed
 TimeoutStopSec=17min
 Restart=always

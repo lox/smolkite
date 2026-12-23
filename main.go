@@ -16,7 +16,7 @@ import (
 
 type options struct {
 	job, queue, token, projects           string
-	github, public                        bool
+	github, public, reserveCgroup         bool
 	cachePort                             int
 	minMemoryMiB, minFreeGiB, maxStoreGiB uint64
 }
@@ -32,6 +32,7 @@ func main() {
 	flag.StringVar(&opt.token, "token-file", "", "absolute path to a Buildkite registration token")
 	flag.StringVar(&opt.projects, "projects", "", "host JSON file mapping pipeline IDs to GitHub repositories (requires --queue and --cache-port)")
 	flag.Uint64Var(&opt.minMemoryMiB, "min-memory-mib", 0, "drain below this much available host memory or on swap activity (requires --queue)")
+	flag.BoolVar(&opt.reserveCgroup, "reserve-cgroup-headroom", false, "also leave room for this worker to grow to its cgroup v2 memory.max (requires --min-memory-mib)")
 	flag.Uint64Var(&opt.minFreeGiB, "min-free-gib", 0, "drain below this much free space on the worker filesystem (requires --queue)")
 	flag.Uint64Var(&opt.maxStoreGiB, "max-store-gib", 0, "evict project parents and mirrors above this soft disk budget (requires --projects)")
 	flag.Parse()
@@ -40,7 +41,8 @@ func main() {
 	persistent := opt.queue != "" && opt.job == ""
 	live := !*smoke && (single || persistent) && filepath.IsAbs(opt.token)
 	if flag.NArg() != 0 || !(local || live) || opt.cachePort < 0 || opt.cachePort > 65535 || (opt.cachePort != 0 && !opt.github) ||
-		(!persistent && (opt.minMemoryMiB != 0 || opt.minFreeGiB != 0)) || (opt.maxStoreGiB != 0 && (opt.projects == "" || opt.maxStoreGiB >= 1<<34)) ||
+		(!persistent && (opt.minMemoryMiB != 0 || opt.minFreeGiB != 0)) || (opt.reserveCgroup && opt.minMemoryMiB == 0) ||
+		(opt.maxStoreGiB != 0 && (opt.projects == "" || opt.maxStoreGiB >= 1<<34)) ||
 		(opt.public && (!persistent || !opt.github)) || (opt.projects != "" && (!persistent || opt.cachePort == 0)) {
 		flag.Usage()
 		os.Exit(2)
@@ -75,7 +77,10 @@ func run(service context.Context, dir string, opt options) (result error) {
 	scripts := filepath.Join(dir, "..", "scripts")
 	hooks := filepath.Join(scripts, "hooks")
 	parent, agentPath := "base", runtime
-	w := worker{home: home, minMemoryMiB: opt.minMemoryMiB, minFreeGiB: opt.minFreeGiB, storeBytes: opt.maxStoreGiB << 30}
+	w := worker{
+		home: home, minFreeGiB: opt.minFreeGiB, storeBytes: opt.maxStoreGiB << 30,
+		minMemoryMiB: opt.minMemoryMiB, reserveCgroup: opt.reserveCgroup,
+	}
 	if opt.projects != "" {
 		w.projects, err = readProjects(opt.projects, filepath.Join(home, "mirrors"))
 		if err != nil {
@@ -95,8 +100,9 @@ func run(service context.Context, dir string, opt options) (result error) {
 		return command(ctx, filepath.Join(runtime, "smolvm"), append([]string{"machine"}, args...)...)
 	}
 	w.machine = machine
-	capacity := func() error { return w.capacity("/proc") }
-	if err := w.waitForCapacity(ctx, capacity); err != nil {
+	host := os.DirFS("/")
+	cold := func() error { return w.capacity(host, false) }
+	if err := w.waitForCapacity(ctx, cold); err != nil {
 		if queue != "" && errors.Is(err, context.Canceled) {
 			return os.RemoveAll(home)
 		}
@@ -276,7 +282,8 @@ func run(service context.Context, dir string, opt options) (result error) {
 			return cmd.Run()
 		}
 		if opt.minMemoryMiB != 0 || opt.minFreeGiB != 0 {
-			return w.supervise(ctx, capacity, start)
+			warm := func() error { return w.capacity(host, true) }
+			return w.supervise(ctx, warm, start)
 		}
 		return start(ctx)
 	}

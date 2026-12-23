@@ -4,9 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"log"
 	"os"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -22,8 +22,60 @@ func counter(data []byte, name string) (uint64, error) {
 	return 0, fmt.Errorf("missing host counter %s", name)
 }
 
+// Before setup, budget for the entire slot. Once the base is running, only
+// reserve the memory this worker can still consume under its cgroup limit.
+func cgroupHeadroomMiB(host fs.FS, warm bool) (uint64, error) {
+	membership, err := fs.ReadFile(host, "proc/self/cgroup")
+	if err != nil {
+		return 0, err
+	}
+	group, ok := strings.CutPrefix(strings.TrimSuffix(string(membership), "\n"), "0::/")
+	if !ok || !fs.ValidPath(group) || group == "." {
+		return 0, errors.New("worker needs a dedicated cgroup v2 service")
+	}
+	dir := "sys/fs/cgroup/" + group + "/"
+	readBytes := func(name string) (uint64, error) {
+		data, err := fs.ReadFile(host, dir+name)
+		if err != nil {
+			return 0, err
+		}
+		n, err := strconv.ParseUint(strings.TrimSpace(string(data)), 10, 63)
+		if err != nil {
+			return 0, fmt.Errorf("expected a finite byte count in %s%s", dir, name)
+		}
+		return n, nil
+	}
+	remaining, err := readBytes("memory.max")
+	if err != nil {
+		return 0, err
+	}
+	if remaining == 0 {
+		return 0, errors.New("worker needs a positive memory.max")
+	}
+	if warm {
+		stat, err := fs.ReadFile(host, dir+"memory.stat")
+		if err != nil {
+			return 0, err
+		}
+		anon, anonErr := counter(stat, "anon")
+		shmem, shmemErr := counter(stat, "shmem")
+		if err := errors.Join(anonErr, shmemErr); err != nil {
+			return 0, err
+		}
+		current, err := readBytes("memory.current")
+		if err != nil {
+			return 0, err
+		}
+		// MemAvailable already counts reclaimable file cache. Use the total
+		// charge only as a ceiling in case memory.stat lags a release.
+		remaining -= min(remaining, current, anon+shmem)
+	}
+	const MiB = 1 << 20
+	return (remaining + MiB - 1) / MiB, nil
+}
+
 // Called serially by the supervisor. Linux counts swap in pages since boot.
-func (w *worker) capacity(proc string) error {
+func (w *worker) capacity(host fs.FS, warm bool) error {
 	if w.minFreeGiB != 0 {
 		free, err := freeGiB(w.home)
 		if err != nil {
@@ -36,7 +88,7 @@ func (w *worker) capacity(proc string) error {
 	if w.minMemoryMiB == 0 {
 		return nil
 	}
-	mem, err := os.ReadFile(filepath.Join(proc, "meminfo"))
+	mem, err := fs.ReadFile(host, "proc/meminfo")
 	if err != nil {
 		return err
 	}
@@ -44,7 +96,7 @@ func (w *worker) capacity(proc string) error {
 	if err != nil {
 		return err
 	}
-	vm, err := os.ReadFile(filepath.Join(proc, "vmstat"))
+	vm, err := fs.ReadFile(host, "proc/vmstat")
 	if err != nil {
 		return err
 	}
@@ -58,6 +110,15 @@ func (w *worker) capacity(proc string) error {
 	w.lastSwap = &swap
 	if available/1024 < w.minMemoryMiB {
 		return fmt.Errorf("%d MiB available, need %d MiB", available/1024, w.minMemoryMiB)
+	}
+	if w.reserveCgroup {
+		growth, err := cgroupHeadroomMiB(host, warm)
+		if err != nil {
+			return err
+		}
+		if available/1024-w.minMemoryMiB < growth {
+			return fmt.Errorf("%d MiB available, need %d MiB for host plus %d MiB for worker", available/1024, w.minMemoryMiB, growth)
+		}
 	}
 	if prev != nil && swap >= *prev+(10<<20) {
 		return fmt.Errorf("%d MiB of swap traffic since last sample", (swap-*prev)>>20)

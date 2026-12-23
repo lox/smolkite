@@ -23,6 +23,7 @@ type worker struct {
 	mu                     sync.Mutex
 	storeBytes, minFreeGiB uint64
 	minMemoryMiB           uint64
+	reserveCgroup          bool
 	lastSwap               *uint64
 	paused                 atomic.Bool
 }

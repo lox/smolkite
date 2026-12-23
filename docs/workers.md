@@ -37,13 +37,23 @@ In this mode mise runs offline.
 The example limits one worker and all its VMs to four CPUs, 5 GiB of RAM
 and no swap. Choose thresholds for your host before starting the service:
 
-- `--min-memory-mib 9216` requires 9 GiB of available host RAM: 4 GiB for
-  other services plus the whole 5 GiB slot. It also watches swap traffic.
+- `--min-memory-mib 4096 --reserve-cgroup-headroom` leaves 4 GiB for other
+  services plus room for this worker to grow to `MemoryMax`. A cold start
+  needs 9 GiB available. If the warm worker already holds 1.5 GiB, it can
+  grow by another 3.5 GiB, so it needs 7.5 GiB available.
 - `--min-free-gib 516` leaves a 500 GiB host reserve plus 16 GiB for
   preparation and job scratch space. It measures the filesystem under `TMPDIR`.
 - `--max-store-gib 12` targets at most 12 GiB of allocated blocks in one
   worker's store, including the base, mirrors and project disks. It requires
   `--projects`. This is a retention target, not a filesystem quota.
+
+Give each worker its own cgroup v2 with a finite `memory.max` before using
+`--reserve-cgroup-headroom`. After setup, Smolkite subtracts `anon` and
+`shmem` in that group's `memory.stat` from the slot budget. It caps the
+deduction at `memory.current` and the limit, then rounds the remaining
+budget up to whole MiB. Linux already counts reclaimable file cache in
+`MemAvailable`. Without the flag, `--min-memory-mib` stays a fixed threshold.
+Use `--min-memory-mib 9216` for the same cold budget without cgroup v2.
 
 The CLI leaves each limit off by default. The worker checks capacity before
 setup, before registration and every ten seconds while polling. Insufficient
@@ -71,8 +81,10 @@ Never point that directory at a shared cache. A restart loses warm parents.
 
 First measure free disk and `MemAvailable` with live workloads running.
 Budget for **all** slots to start together. These probes do not reserve
-capacity. For two 5 GiB slots and an 8 GiB host reserve, set the memory
-threshold on both to 18432 MiB. Include both slots' scratch space in the
+capacity. For two 5 GiB slots and an 8 GiB host reserve, set both workers
+to `--min-memory-mib 13312 --reserve-cgroup-headroom`. Each budgets 8 GiB
+for the host, the full 5 GiB for its neighbour and its own remaining growth.
+Both require 18 GiB to start cold. Include both slots' scratch space in the
 disk threshold too. Check peak memory, swap, disk and application latency
 under load before leaving another slot enabled.
 
