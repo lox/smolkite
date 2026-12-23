@@ -1,9 +1,36 @@
-# Share a host with other workloads
+# Running workers
 
-Start with [one worker](../README.md#run-a-persistent-worker). The sample
-`smolkite.service` loads `/etc/smolkite/smolkite.json` as its [project
-map](projects.md). Use `{}` if you have no mapped repositories. Keep the
-worker's private store on a local disk, separate from persistent data.
+Start with [one worker on a trusted queue](../README.md#run-a-buildkite-pipeline)
+or [run one scheduled job](#run-one-scheduled-job) without polling a queue.
+Each worker handles one job at a time. Send `SIGTERM` to Smolkite alone to
+drain the active job. Allow the supervisor time for the longest job plus cleanup.
+
+## Run a persistent cache worker
+
+The [example systemd service](../scripts/smolkite.service) uses the `ovh`
+queue. Adjust the queue, credentials, install paths and [host limits](#leave-room-for-the-next-job)
+before enabling it. Keep the worker's private store on a local disk, separate
+from persistent data.
+
+1. Keep `scripts/` alongside `bin/` in the release. From the release root,
+   run `bash scripts/guest-tools` to bundle the tools for the guest.
+2. Configure [Garage](caching.md#store-buildkite-archives-in-garage) and install
+   the [Garage](../scripts/smolkite-garage.service) and [download cache](../scripts/smolkite-downloads.service)
+   units. The latter serves public Go and npm downloads on loopback port 18134.
+   Keep it separate from single-job caches that allow unscoped writes.
+3. Put the scoped agent token in `/etc/smolkite/hosted-ovh.token` and the
+   [project map](projects.md) in `/etc/smolkite/smolkite.json`. Use `{}` for
+   no mapped repositories. Install the worker unit as `smolkite.service`.
+
+The service **allows public internet access** with `--public-network`.
+SmolVM blocks private networks, metadata and host addresses, but jobs can
+send anything they read to public endpoints. Only allow reviewed code and
+trusted build initiators.
+
+Without that flag, `--github` limits guests to `github.com` and
+`dl-cdn.alpinelinux.org`. Persistent cache workers also allow
+`agent-edge.buildkite.com` and `agent.buildkite.com` for registry calls.
+In this mode mise runs offline.
 
 ## Leave room for the next job
 
@@ -95,3 +122,39 @@ installing it. Check both badges after starting the service. If Buildkite
 rejects the token or returns unusable metrics, the monitor logs the error
 and skips both reports. Three-minute heartbeats mark missed reports down
 within three to six minutes. Check `journalctl -u smolkite-monitor` first.
+
+## Run one scheduled job
+
+Use a trusted, manual pipeline in a separate cluster. Start with this step:
+
+```yaml
+steps:
+  - label: Check the guest
+    agents:
+      queue: default
+    env:
+      BUILDKITE_BOOTSTRAP_PHASES: command
+    command: /usr/local/bin/buildkite-agent --version
+    timeout_in_minutes: 2
+```
+
+Give the host a short-lived registration token in a private file outside the
+checkout. Restrict it to the worker's egress IP and the default queue. Use the
+scheduled job's UUID, not the build number:
+
+```sh
+bin/smolkite --job "$JOB_ID" --token-file /run/credentials/agent-token
+```
+
+For a public GitHub pipeline, add `--github` to that command, set
+`BUILDKITE_BOOTSTRAP_PHASES: checkout,command` and use a command such as
+`git rev-parse HEAD`. Git rewrites `git@github.com:owner/repo.git` to HTTPS.
+No SSH keys or private repository credentials are needed. Submodules are
+disabled. Without `--cache-port`, use vendored or standard-library dependencies
+compatible with Alpine's Go version. Direct registry access and artifact uploads
+are outside the allowlist.
+
+The agent acquires that job and disconnects. The host needs Buildkite HTTPS
+access. The caller owns the credential file and its removal. Limit CPU, memory
+and runtime around the whole process tree. On a forced kill, inspect the
+`smolkite-*` directory under `TMPDIR` for leftover state before removing it.
