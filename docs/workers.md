@@ -55,3 +55,43 @@ for private checkouts. Start only the instances you sized. Each has a
 separate cgroup, VM store, Git mirrors, job grants and sockets. The public
 download cache and scoped Garage registry can be shared. Never use the
 agent's `--spawn` flag with a shared worker home.
+
+## Monitor a queue
+
+Run one `smolkite-monitor` per queue, independently of the workers. It
+reads the [Buildkite metrics API](https://buildkite.com/docs/apis/agent-api/metrics)
+every minute and sends two up/down reports to Gatus. For `--queue ovh`:
+
+- `smolkite_ovh-agents` is up when at least one agent is connected, even
+  if every agent is busy. A drained worker no longer counts.
+- `smolkite_ovh-queue` goes down after five minutes with scheduled jobs
+  in every sample. This measures sustained backlog, not the age of an
+  individual job. Jobs waiting on dependencies do not count.
+
+Add these external endpoints to Gatus. Replace `ovh` in both names for a
+different queue. Use lowercase letters, digits and hyphens for the key.
+
+```yaml
+external-endpoints:
+  - group: Smolkite
+    name: ovh agents
+    token: "${SMOLKITE_HEARTBEAT_TOKEN}"
+    heartbeat: {interval: 3m}
+  - group: Smolkite
+    name: ovh queue
+    token: "${SMOLKITE_HEARTBEAT_TOKEN}"
+    heartbeat: {interval: 3m}
+```
+
+Set `SMOLKITE_HEARTBEAT_TOKEN` to a fresh random value on Gatus and put
+the same value in `/etc/smolkite/heartbeat.token` on the monitor host.
+Create a separate [agent token](https://buildkite.com/docs/agent/self-hosted/scoped-agent-tokens)
+in the queue's cluster with **only Read metrics**. Restrict its source IPs
+and save it in `/etc/smolkite/metrics.token`. Keep both files root-only.
+Do not grant the monitor permission to run jobs or pass either token to VMs.
+
+Set the queue and HTTPS origin in `scripts/smolkite-monitor.service` before
+installing it. Check both badges after starting the service. If Buildkite
+rejects the token or returns unusable metrics, the monitor logs the error
+and skips both reports. Three-minute heartbeats mark missed reports down
+within three to six minutes. Check `journalctl -u smolkite-monitor` first.

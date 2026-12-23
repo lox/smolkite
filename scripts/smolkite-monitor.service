@@ -1,0 +1,19 @@
+[Unit]
+Description=Report Buildkite queue health to Gatus
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+DynamicUser=yes
+LoadCredential=metrics:/etc/smolkite/metrics.token
+LoadCredential=heartbeat:/etc/smolkite/heartbeat.token
+ExecStart=/opt/smolkite/current/bin/smolkite-monitor --queue ovh --gatus https://monitoring.lox.sh \
+  --metrics-token-file %d/metrics --heartbeat-token-file %d/heartbeat
+Restart=on-failure
+RestartSec=30s
+PrivateTmp=yes
+ProtectHome=yes
+LimitCORE=0
+
+[Install]
+WantedBy=multi-user.target
