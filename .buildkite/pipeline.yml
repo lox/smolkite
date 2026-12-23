@@ -19,3 +19,27 @@ steps:
       - tar -czf bin/smolkite-linux-amd64.tar.gz -C bin smolkite smolkite-monitor buildkite-agent content-cache
     artifact_paths: bin/smolkite-linux-amd64.tar.gz
     timeout_in_minutes: 20
+
+  - label: ':go: Test inside Smolkite'
+    key: test-ovh
+    if: >-
+      build.env("SMOLKITE_CI") == "1" &&
+      build.branch == pipeline.default_branch &&
+      build.pull_request.id == null &&
+      build.merge_queue.base_branch == null &&
+      build.tag == null
+    agents:
+      queue: ovh
+    env:
+      BUILDKITE_BOOTSTRAP_PHASES: checkout,command
+      GOCACHE: /tmp/objects
+      GOTOOLCHAIN: local
+      GOMAXPROCS: '4'
+      GOFLAGS: '-trimpath -count=1'
+    command:
+      - test "$$(git rev-list --count HEAD)" = 1
+      - go version
+      - go vet ./...
+      - go test -race ./...
+      - bash scripts/test-checkout
+    timeout_in_minutes: 15

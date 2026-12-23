@@ -174,7 +174,7 @@ func run(service context.Context, dir string, opt options) (result error) {
 		case cachePort == 0:
 			install = append(install, "go")
 		case queue != "":
-			install = append(install, "bash", "build-base", "coreutils", "socat", "py3-yaml")
+			install = append(install, "bash", "build-base", "coreutils", "curl", "socat", "py3-yaml")
 		default:
 			install = append(install, "go", "bash", "build-base", "coreutils", "nodejs", "npm", "socat")
 		}
