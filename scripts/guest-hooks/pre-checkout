@@ -2,13 +2,16 @@
 set -eu
 pack=$BUILDKITE_HOOKS_PATH/checkout.pack
 if [ -f "$pack" ]; then
-  # Keep the agent's normal checkout and commit verification. Only the
-  # transport changes, and only inside this disposable child.
+  # The host verified the refs. Serve the names the agent fetches from
+  # a single-commit remote inside this disposable child.
   repo=$BUILDKITE_HOOKS_PATH/repo.git
   git init -q --bare "$repo"
   printf '%s\n' "$BUILDKITE_COMMIT" > "$repo/shallow"
   git -C "$repo" index-pack --stdin < "$pack" >/dev/null
   git -C "$repo" update-ref "refs/heads/$BUILDKITE_BRANCH" "$BUILDKITE_COMMIT"
+  if [ "$BUILDKITE_PULL_REQUEST" != false ]; then
+    git -C "$repo" update-ref "refs/pull/$BUILDKITE_PULL_REQUEST/head" "$BUILDKITE_COMMIT"
+  fi
   git -C "$repo" symbolic-ref HEAD "refs/heads/$BUILDKITE_BRANCH"
   git config --global "url.file://$repo.insteadOf" "$BUILDKITE_REPO"
   rm "$pack"

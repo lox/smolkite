@@ -70,6 +70,9 @@ func TestGarageRelay(t *testing.T) {
 	grantJob(t, home, "feature", pipeline, "feature/new", "false", "")
 	request("PUT", "feature", obj, 200)
 	request("GET", "feature", obj, 200)
+	grantJob(t, home, "pr", pipeline, "feature/new", "42", "")
+	request("GET", "pr", obj, 404)
+	request("PUT", "pr", obj, 404)
 	grantJob(t, home, "other", "aaaaaaaa-2222-3333-4444-555555555555", "trunk", "false", "")
 	request("GET", "other", obj, 404)
 	if len(paths) != 5 || paths[0] == paths[1] || paths[1] != paths[2] || paths[0] != paths[3] || paths[4] == paths[0] {

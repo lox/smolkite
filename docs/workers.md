@@ -68,8 +68,9 @@ The cgroup limit remains essential.
 Between jobs, the worker evicts the least recently used project and its
 mirror first until both disk thresholds hold or only the base remains.
 If a new preparation is too large to keep, the job still gets its verified
-checkout and uses archive caching. Allow extra space for in-flight writes.
-Garage and the download cache have separate limits.
+checkout. Branch builds can fall back to archive caching; PRs cannot.
+Allow extra space for in-flight writes. Garage and the download cache have
+separate limits.
 
 On idle ticks the worker removes abandoned children and incomplete parents.
 It rebuilds a missing project parent on demand. A missing base or unreadable

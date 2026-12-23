@@ -68,19 +68,22 @@ func (w *worker) prepare(ctx context.Context, env map[string]string) error {
 	}
 	parent := "base"
 	m := w.projects[env["BUILDKITE_PIPELINE_ID"]]
-	if m != nil && (m.TokenFile != "" || (env["BUILDKITE_PULL_REQUEST"] == "false" && env["BUILDKITE_TAG"] == "")) {
+	if m != nil && (m.TokenFile != "" || env["BUILDKITE_TAG"] == "") {
 		start := time.Now()
 		m.used = start
 		base, err := m.snapshot(ctx, env, pack)
 		if err != nil {
-			return err
-		}
-		if base != "" {
+			if m.TokenFile != "" || env["BUILDKITE_PULL_REQUEST"] == "false" {
+				return err
+			}
+			// Public PRs could already run with an ordinary guest checkout.
+			log.Printf("%s: using ordinary PR checkout: %v", m.Repository, err)
+		} else if base != "" {
 			sha := env["BUILDKITE_COMMIT"]
 			log.Printf("snapshot %s %.12s in %s", m.Repository, sha, time.Since(start).Round(time.Millisecond))
 			parent, err = w.selectParent(ctx, m, base, sha, time.Now())
 			if err != nil {
-				log.Printf("%s: using base and archive cache: %v", m.Repository, err)
+				log.Printf("%s: using base: %v", m.Repository, err)
 				parent = "base"
 			}
 		}

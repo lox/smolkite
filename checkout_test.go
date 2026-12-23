@@ -130,7 +130,7 @@ func TestPrivateFetch(t *testing.T) {
 		http.Redirect(w, r, redirect.URL+r.RequestURI, 302)
 	}))
 	m := mirror{dir: filepath.Join(dir, "git"), remote: srv.URL, project: project{Repository: "example/repo", Branch: "main", TokenFile: token}}
-	_, err := m.fetch(t.Context(), "main")
+	_, err := m.fetch(t.Context(), "main", "")
 	srv.Close()
 	if err == nil || !sent || strings.Contains(err.Error(), "synthetic") {
 		t.Fatalf("expected authenticated fetch to reject redirect: %v, authenticated=%t", err, sent)

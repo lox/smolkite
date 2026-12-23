@@ -177,7 +177,7 @@ func (w *worker) maintain(ctx context.Context, now time.Time) error {
 			continue
 		}
 		if !now.Before(p.refresh) {
-			base, err := m.fetch(ctx, m.Branch)
+			base, err := m.fetch(ctx, m.Branch, "")
 			if err == nil {
 				_, err = w.selectParent(ctx, m, base, "", now)
 			}

@@ -1,20 +1,30 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Bootstrap a real checkout with network Git transports disabled.
-home=$(mktemp -d)
-trap 'rm -rf "$home"' EXIT
-mkdir "$home/hooks"
-cp scripts/guest-hooks/pre-checkout "$home/hooks/"
+# Bootstrap both checkout paths with network Git transports disabled.
+root=$(mktemp -d)
+trap 'rm -rf "$root"' EXIT
 commit=$(git rev-parse HEAD)
 { echo "$commit"; git rev-list --objects --no-object-names "$commit^{tree}"; } |
-  git pack-objects --stdout > "$home/hooks/checkout.pack"
-env -i HOME="$home" PATH=/usr/bin:/bin GIT_ALLOW_PROTOCOL=file \
-  BUILDKITE_HOOKS_PATH="$home/hooks" BUILDKITE_BUILD_CHECKOUT_PATH="$home/work" \
-  BUILDKITE_REPO=git@github.com:example/private.git BUILDKITE_COMMIT="$commit" \
-  BUILDKITE_COMMIT_RESOLVED=true BUILDKITE_BRANCH=dev/topic BUILDKITE_PULL_REQUEST=false \
-  BUILDKITE_PIPELINE_PROVIDER=github BUILDKITE_PIPELINE_SLUG=repo BUILDKITE_AGENT_NAME=test \
-  BUILDKITE_ORGANIZATION_SLUG=test BUILDKITE_JOB_ID=fixture BUILDKITE_BOOTSTRAP_PHASES=checkout,command \
-  BUILDKITE_COMMAND='test "$(git rev-parse HEAD)" = "$BUILDKITE_COMMIT" && test "$(git rev-list --count HEAD)" = 1 && git fsck' \
-  bin/buildkite-agent bootstrap --sockets-path "$home/s" --ssh-keyscan=false --git-submodules=false \
-    --pty=false --git-commit-verification fail-closed --checkout-attempts 1
+  git pack-objects --stdout > "$root/checkout.pack"
+
+checkout() {
+  local home=$root/$1
+  mkdir -p "$home/hooks"
+  cp scripts/guest-hooks/pre-checkout "$root/checkout.pack" "$home/hooks/"
+  env -i HOME="$home" PATH=/usr/bin:/bin GIT_ALLOW_PROTOCOL=file \
+    BUILDKITE_HOOKS_PATH="$home/hooks" BUILDKITE_BUILD_CHECKOUT_PATH="$home/work" \
+    BUILDKITE_REPO=git@github.com:example/repo.git BUILDKITE_COMMIT="$commit" \
+    BUILDKITE_COMMIT_RESOLVED=true BUILDKITE_BRANCH=dev/topic BUILDKITE_PULL_REQUEST="$1" \
+    BUILDKITE_PIPELINE_PROVIDER=github BUILDKITE_PIPELINE_SLUG=repo BUILDKITE_AGENT_NAME=test \
+    BUILDKITE_ORGANIZATION_SLUG=test BUILDKITE_JOB_ID=fixture BUILDKITE_BOOTSTRAP_PHASES=checkout,command \
+    BUILDKITE_COMMAND='test "$(git rev-parse HEAD)" = "$BUILDKITE_COMMIT" && test "$(git rev-list --count HEAD)" = 1 && git fsck' \
+    bin/buildkite-agent bootstrap --sockets-path "$home/s" --ssh-keyscan=false --git-submodules=false \
+      --pty=false --git-commit-verification "$2" --checkout-attempts 1
+}
+
+checkout false fail-closed
+# The agent skips branch verification on PRs and can silently fall back to
+# fetching just the SHA. Check that it actually fetched the PR ref.
+checkout 42 strict
+grep -F 'refs/pull/42/head' "$root/42/work/.git/FETCH_HEAD"

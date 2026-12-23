@@ -28,15 +28,31 @@ It rejects mismatched repositories, missing branches, abbreviated commits
 and commits outside the fetched branch. Use `checkout,command` bootstrap
 phases with a resolved SHA. A failed fetch never authorizes an old ref.
 Private projects require the snapshot setting and reject PRs and tags.
-Public PRs, tags, older commits without the setting and unmapped projects
+Public tags, older public commits without the setting and unmapped projects
 use the normal guest checkout, without access to the host mirror.
 
 The pinned executor asks to branch from `smolkite`. A host wrapper selects
 the real parent and copies a self-contained pack into the new guest. The
 pre-checkout hook makes it a local Git remote for the agent's normal checkout.
 The GitHub credential, bare mirror and host control socket stay on the host.
-Run `bash scripts/test-checkout` after `bash scripts/build` to check the
-agent's fail-closed verification with only the file transport available.
+Run `bash scripts/test-checkout` after `bash scripts/build` to exercise both
+branch and PR checkouts with only the file transport available.
+
+## Reuse a prepared VM for trusted pull requests
+
+Keep fork builds disabled on the trusted queue. For a public project without
+`token_file`, Smolkite can also serve a GitHub PR targeting the configured
+default branch. Both the pipeline and the PR source must name the mapped
+repository. The agent skips branch verification for PRs, so the host fetches
+the source branch and `refs/pull/<number>/head` together with the default
+branch. Both heads must match the job's full commit ID. A PR ref alone
+isn't enough: GitHub publishes one for forks too.
+
+If either head moved, verification fails or the build requests a test merge
+or custom refspec, the PR keeps its ordinary guest checkout on the generic
+VM. It gets no pack or prepared files. A verified PR gets its own checkout
+and can use a copy of the default branch VM when the inputs below match.
+PRs never read or write Buildkite cache archives, even on the generic VM.
 
 ## Prepare tools and dependencies once
 
@@ -79,9 +95,10 @@ restart starts cold.
 
 Prepared jobs skip both archive restore and save. A different input on a
 topic branch, a missing input, or a failed preparation uses the generic VM
-and the usual `.buildkite/cache.yml` hooks. `setup` still runs in every job.
-Preparation has a five-minute deadline. A failed Git verification still
-rejects the job, and malformed guest configuration still fails setup.
+and the usual `.buildkite/cache.yml` hooks for branch builds. `setup` still
+runs in every job. Preparation has a five-minute deadline. A failed Git
+verification rejects a mapped branch build. Malformed guest configuration
+still fails setup.
 
 ## Run Smolkite's own tests in a VM
 
@@ -89,6 +106,6 @@ Map the Smolkite pipeline on a public-network `ovh` worker with curl in
 the guest. Set `SMOLKITE_CI=1` on a default-branch build. The [recipe](../.buildkite/smolkite.yml)
 warms the Go compiler cache. The [job](../.buildkite/pipeline.yml) checks
 for a single-commit checkout, runs vet and the race suite, then tests the
-guest's agent with a second local checkout. Pull requests, merge queues and
+guest's agent with local branch and PR checkouts. Pull requests, merge queues and
 tags stay on Hosted. Hosted always builds the binaries, so you can still
 ship a fix if the worker is offline.

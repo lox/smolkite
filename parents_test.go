@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -138,6 +139,100 @@ func TestProjectParents(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(home, "checkout.pack")); err != nil {
 		t.Fatal("eviction removed the verified checkout")
+	}
+}
+
+func TestPullRequestParents(t *testing.T) {
+	repo, env := fixture(t)
+	commit(t, repo, "lock", "version 1")
+	main := commit(t, repo, ".buildkite/smolkite.yml", recipe)
+	git(t, repo, "switch", "-qc", "dev/topic")
+	head := commit(t, repo, "source", "pull request")
+	const ref = "refs/pull/42/head"
+	git(t, repo, "update-ref", ref, head)
+	git(t, repo, "update-ref", "refs/pull/0/head", head)
+	env["BUILDKITE_BRANCH"], env["BUILDKITE_COMMIT"] = "dev/topic", head
+	env["BUILDKITE_PIPELINE_PROVIDER"] = "github"
+	env["BUILDKITE_PULL_REQUEST"] = "42"
+	env["BUILDKITE_PULL_REQUEST_BASE_BRANCH"] = "main"
+	env["BUILDKITE_PULL_REQUEST_REPO"] = "https://github.com/example/repo.git"
+
+	home := t.TempDir()
+	m := &mirror{dir: filepath.Join(home, "git"), remote: repo, project: project{Repository: "example/repo", Branch: "main"}}
+	w := worker{home: home, projects: map[string]*mirror{pipeline: m}}
+	var prepared []string
+	w.machine = func(ctx context.Context, args ...string) *exec.Cmd {
+		if args[0] == "exec" && args[4] == "/usr/local/bin/smolkite-prepare" {
+			prepared = append(prepared, args[5])
+		}
+		return exec.CommandContext(ctx, "true")
+	}
+	check := func(t *testing.T, job map[string]string, snapshot, warm bool) {
+		t.Helper()
+		if err := w.prepare(t.Context(), job); err != nil {
+			t.Fatal(err)
+		}
+		want := "base"
+		if warm {
+			if m.parent == nil {
+				t.Fatal("missing prepared parent")
+			}
+			want = m.parent.name
+		}
+		plan, err := os.ReadFile(filepath.Join(home, "parent"))
+		if err != nil || string(plan) != want+"\n" {
+			t.Fatalf("parent %q, want %q: %v", plan, want, err)
+		}
+		_, err = os.Stat(filepath.Join(home, "checkout.pack"))
+		if (snapshot && err != nil) || (!snapshot && !os.IsNotExist(err)) {
+			t.Fatalf("want snapshot=%t: %v", snapshot, err)
+		}
+	}
+	check(t, env, true, true)
+	for key, value := range map[string]string{
+		"BUILDKITE_PULL_REQUEST_REPO":                "https://github.com/fork/repo.git",
+		"BUILDKITE_REPO":                             "git@github.com:other/repo.git",
+		"BUILDKITE_PIPELINE_PROVIDER":                "other",
+		"BUILDKITE_PULL_REQUEST_BASE_BRANCH":         "release",
+		"BUILDKITE_PULL_REQUEST":                     "0",
+		"BUILDKITE_PULL_REQUEST_USING_MERGE_REFSPEC": "true",
+		"BUILDKITE_REFSPEC":                          ref,
+		"BUILDKITE_TAG":                              "v1",
+		"BUILDKITE_BRANCH":                           "main",
+		"BUILDKITE_COMMIT":                           main,
+	} {
+		t.Run(key, func(t *testing.T) {
+			job := maps.Clone(env)
+			job[key] = value
+			check(t, job, false, false)
+		})
+	}
+	env["BUILDKITE_PULL_REQUEST_REPO"] = "git://github.com/example/repo.git"
+	check(t, env, true, true)
+	// Exercise both sides of a moving PR, including a stale local ref.
+	git(t, repo, "update-ref", "-d", ref)
+	check(t, env, false, false)
+	git(t, repo, "update-ref", ref, main)
+	check(t, env, false, false)
+	git(t, repo, "update-ref", ref, head)
+	changed := commit(t, repo, "lock", "version 2")
+	check(t, env, false, false)
+	git(t, repo, "update-ref", ref, changed)
+	env["BUILDKITE_COMMIT"] = changed
+	check(t, env, true, false)
+	commit(t, repo, "lock", "version 1")
+	env["BUILDKITE_COMMIT"] = commit(t, repo, ".buildkite/smolkite.yml", strings.Replace(recipe, "echo prepare", "exit 1", 1))
+	git(t, repo, "update-ref", ref, env["BUILDKITE_COMMIT"])
+	check(t, env, true, false)
+	if len(prepared) != 1 || prepared[0] != main {
+		t.Fatalf("only the configured default branch should train a parent, got %v", prepared)
+	}
+	m.TokenFile = filepath.Join(home, "token")
+	if err := os.WriteFile(m.TokenFile, []byte("fixture"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.prepare(t.Context(), env); err == nil {
+		t.Fatal("accepted a PR on a private mapping")
 	}
 }
 

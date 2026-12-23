@@ -34,6 +34,7 @@ type mirror struct {
 var (
 	repository = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9_-][A-Za-z0-9._-]*$`)
 	commitID   = regexp.MustCompile(`^[a-f0-9]{40}$`)
+	pullNumber = regexp.MustCompile(`^[1-9][0-9]*$`)
 )
 
 func readProjects(path, root string) (map[string]*mirror, error) {
@@ -71,7 +72,7 @@ func (m *mirror) git(ctx context.Context, args ...string) *exec.Cmd {
 	return cmd
 }
 
-func (m *mirror) fetch(ctx context.Context, branch string) (string, error) {
+func (m *mirror) fetch(ctx context.Context, branch, pr string) (string, error) {
 	if err := os.MkdirAll(m.dir, 0700); err != nil {
 		return "", err
 	}
@@ -88,6 +89,9 @@ func (m *mirror) fetch(ctx context.Context, branch string) (string, error) {
 	if branch != m.Branch {
 		args = append(args, "+refs/heads/"+branch+":refs/smolkite/job")
 	}
+	if pr != "" {
+		args = append(args, "+refs/pull/"+pr+"/head:refs/smolkite/pull")
+	}
 	cmd := m.git(ctx, args...)
 	if m.TokenFile != "" {
 		data, err := os.ReadFile(m.TokenFile)
@@ -101,29 +105,60 @@ func (m *mirror) fetch(ctx context.Context, branch string) (string, error) {
 	if err := cmd.Run(); err != nil {
 		return "", fmt.Errorf("fetch %s: %w", m.Repository, err)
 	}
-	out, err := m.git(ctx, "rev-parse", "--verify", "refs/smolkite/default^{commit}").Output()
+	return m.tip(ctx, "default")
+}
+
+func (m *mirror) tip(ctx context.Context, ref string) (string, error) {
+	out, err := m.git(ctx, "rev-parse", "--verify", "refs/smolkite/"+ref+"^{commit}").Output()
 	return strings.TrimSpace(string(out)), err
 }
 
+func (p project) matchesRepo(url string) bool {
+	repo := strings.TrimSuffix(url, ".git")
+	return repo == "git@github.com:"+p.Repository || repo == "https://github.com/"+p.Repository
+}
+
 func (m *mirror) snapshot(ctx context.Context, env map[string]string, dest string) (string, error) {
-	repo := strings.TrimSuffix(env["BUILDKITE_REPO"], ".git")
 	branch, sha := env["BUILDKITE_BRANCH"], env["BUILDKITE_COMMIT"]
-	if (repo != "git@github.com:"+m.Repository && repo != "https://github.com/"+m.Repository) ||
-		env["BUILDKITE_PIPELINE_DEFAULT_BRANCH"] != m.Branch || env["BUILDKITE_PULL_REQUEST"] != "false" ||
+	if !m.matchesRepo(env["BUILDKITE_REPO"]) || env["BUILDKITE_PIPELINE_DEFAULT_BRANCH"] != m.Branch ||
 		env["BUILDKITE_TAG"] != "" || !commitID.MatchString(sha) {
-		return "", errors.New("snapshot requires the configured repository, branch build and full commit ID")
+		return "", errors.New("snapshot requires the configured repository, default branch and full commit ID")
 	}
-	base, err := m.fetch(ctx, branch)
+	pr := env["BUILDKITE_PULL_REQUEST"]
+	if pr == "false" {
+		pr = ""
+	} else {
+		source := env["BUILDKITE_PULL_REQUEST_REPO"]
+		merge := env["BUILDKITE_PULL_REQUEST_USING_MERGE_REFSPEC"]
+		if m.TokenFile != "" || !pullNumber.MatchString(pr) || env["BUILDKITE_PIPELINE_PROVIDER"] != "github" ||
+			branch == m.Branch || env["BUILDKITE_PULL_REQUEST_BASE_BRANCH"] != m.Branch ||
+			(!m.matchesRepo(source) && strings.TrimSuffix(source, ".git") != "git://github.com/"+m.Repository) ||
+			env["BUILDKITE_REFSPEC"] != "" || (merge != "" && merge != "false") {
+			return "", errors.New("expected a same-repository GitHub PR head on a public project")
+		}
+	}
+	base, err := m.fetch(ctx, branch, pr)
 	if err != nil {
 		return "", err
 	}
-	tip := base
-	if branch != m.Branch {
-		tip = "refs/smolkite/job"
-	}
-	kind, err := m.git(ctx, "cat-file", "-t", sha).Output()
-	if err != nil || string(kind) != "commit\n" || m.git(ctx, "merge-base", "--is-ancestor", sha, tip).Run() != nil {
-		return "", errors.New("commit not on the requested branch")
+	if pr != "" {
+		// GitHub publishes pull refs for forks too. The agent skips branch
+		// verification on PRs, so pin both freshly fetched tips here.
+		for _, ref := range []string{"job", "pull"} {
+			tip, err := m.tip(ctx, ref)
+			if err != nil || tip != sha {
+				return "", errors.New("commit must match both the source branch and PR head")
+			}
+		}
+	} else {
+		tip := base
+		if branch != m.Branch {
+			tip = "refs/smolkite/job"
+		}
+		kind, err := m.git(ctx, "cat-file", "-t", sha).Output()
+		if err != nil || string(kind) != "commit\n" || m.git(ctx, "merge-base", "--is-ancestor", sha, tip).Run() != nil {
+			return "", errors.New("commit not on the requested branch")
+		}
 	}
 	config, err := m.config(ctx, sha)
 	if err != nil {
