@@ -109,6 +109,8 @@ alone to drain the active job before cleanup. Allow the supervisor enough
 time for the longest job plus cleanup. See `scripts/smolkite.service` for a
 systemd example. Before enabling it, configure the install path, queue,
 [project map](docs/projects.md) and [host limits](docs/workers.md).
+You can [monitor the queue in Gatus](docs/workers.md#monitor-a-queue)
+even when the worker is offline.
 
 Use `BUILDKITE_BOOTSTRAP_PHASES: checkout,command` for public GitHub jobs
 with resolved commits. Persistent cache workers also allow the guest to reach
@@ -256,7 +258,8 @@ and runtime around the whole process tree. On a forced kill, inspect the
 
 On hosted Linux amd64, run `buildkite-agent pipeline upload .buildkite/pipeline.yml`.
 It checks formatting, runs `go vet ./...` and `go test -race ./...`, validates
-the KVM pipeline and packages all three binaries as `bin/smolkite-linux-amd64.tar.gz`.
+the KVM pipeline and packages the worker, monitor, agent and content-cache
+as `bin/smolkite-linux-amd64.tar.gz`.
 Extract the archive into `bin/` instead of running `scripts/build` if using CI artifacts.
 
 Run `buildkite-agent pipeline upload .buildkite/kvm.yml` separately from a

@@ -13,8 +13,9 @@ steps:
       - go test -race ./...
       - bash scripts/build
       - bin/smolkite --help
+      - bin/smolkite-monitor --help
       - bash scripts/test-checkout
       - buildkite-agent pipeline upload --dry-run .buildkite/kvm.yml
-      - tar -czf bin/smolkite-linux-amd64.tar.gz -C bin smolkite buildkite-agent content-cache
+      - tar -czf bin/smolkite-linux-amd64.tar.gz -C bin smolkite smolkite-monitor buildkite-agent content-cache
     artifact_paths: bin/smolkite-linux-amd64.tar.gz
     timeout_in_minutes: 20
