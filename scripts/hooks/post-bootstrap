@@ -1,3 +1,9 @@
 #!/bin/sh
 set -eu
-rm -f "$HOME/grant-${BUILDKITE_JOB_ID:?}" "$HOME/parent" "$HOME/checkout.pack"
+# Keep maintenance out of the slot until the worker replies, even on warm jobs.
+trap 'rm -f "$HOME/parent"' EXIT
+rm -f "$HOME/grant-${BUILDKITE_JOB_ID:?}" "$HOME/checkout.pack"
+if [ "${SMOLKITE_WORKER:-}" = 1 ]; then
+  curl -qfsS --noproxy '*' --max-time 25 --unix-socket "$HOME/control.sock" -X POST \
+    "http://localhost/finish/$BUILDKITE_JOB_ID"
+fi

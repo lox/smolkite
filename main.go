@@ -301,7 +301,7 @@ func run(service context.Context, dir string, opt options) (result error) {
 			args = append(args, "--acquire-job", id, "--reflect-exit-status", "--tags", "queue=default")
 		}
 		if workerGuest {
-			args = append(args, "--hooks-path", hooks, "--experiment", "post-bootstrap-hook")
+			args = append(args, "--hooks-path", hooks, "--experiment", "post-bootstrap-hook", "--post-bootstrap-timeout", "30s")
 		}
 		if github {
 			args = append(args, "--no-pty", "--no-git-submodules", "--no-ssh-keyscan")

@@ -344,12 +344,17 @@ func TestProjectImage(t *testing.T) {
 		t.Fatal("retry must prepare a new branch from the original image")
 	}
 	m.Images["next"] = nodeImage
+	git(t, repo, "switch", "-q", "main")
+	env["BUILDKITE_BRANCH"] = "main"
 	other := job(commit(t, repo, config, "checkout: snapshot\nimage: next\n"), true)
 	if len(deleted) != 3 || deleted[1] != warm || deleted[2] != created[0] || len(created) != 2 || other != created[1] {
-		t.Fatalf("image switch must retire the dependent before its source: created %v, deleted %v", created, deleted)
+		t.Fatalf("main image switch must retire the dependent before its source: created %v, deleted %v", created, deleted)
 	}
+	main = commit(t, repo, config, "image: web\n"+recipe)
 	warm = job(main, true)
+	env["BUILDKITE_BRANCH"] = "topic"
 	cold = job(changed, true)
+	env["BUILDKITE_BRANCH"] = "main"
 	fail = "stop"
 	calls, deleted = nil, nil
 	job(main, false)
@@ -364,5 +369,187 @@ func TestProjectImage(t *testing.T) {
 	job(main, false)
 	if m.clean == nil || !m.clean.stopped || m.parent != nil {
 		t.Fatal("a failed installer could still be running, so the source must stay parked")
+	}
+}
+
+func TestAlternateImage(t *testing.T) {
+	repo, env := fixture(t)
+	commit(t, repo, "lock", "one")
+	main := commit(t, repo, ".buildkite/smolkite.yml", "image: web\n"+recipe)
+	git(t, repo, "switch", "-qc", "topic")
+	head := commit(t, repo, ".buildkite/smolkite.yml", "image: next\n"+recipe)
+	git(t, repo, "update-ref", "refs/pull/42/head", head)
+	env["BUILDKITE_PIPELINE_PROVIDER"] = "github"
+	env["BUILDKITE_PULL_REQUEST_BASE_BRANCH"] = "main"
+	env["BUILDKITE_PULL_REQUEST_REPO"] = env["BUILDKITE_REPO"]
+	next := strings.Replace(nodeImage, "b44e", "e44b", 1)
+	home := t.TempDir()
+	m := &mirror{dir: filepath.Join(home, "mirror"), remote: repo, project: project{
+		Repository: "example/repo", Branch: "main", Images: map[string]string{"web": nodeImage, "next": next},
+	}}
+	w := worker{home: home, projects: map[string]*mirror{pipeline: m}}
+	var created, deleted, trained []string
+	w.machine = func(ctx context.Context, args ...string) *exec.Cmd {
+		switch args[0] {
+		case "create":
+			created = append(created, args[2]+" "+args[4])
+		case "delete":
+			deleted = append(deleted, args[2])
+		case "exec":
+			if args[4] == "/usr/local/bin/smolkite-prepare" {
+				trained = append(trained, args[5])
+			}
+		}
+		return exec.CommandContext(ctx, "true")
+	}
+	srv, err := w.serve()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+	start := func(id, branch, sha, pr string) string {
+		t.Helper()
+		env["BUILDKITE_JOB_ID"], env["BUILDKITE_BRANCH"] = id, branch
+		env["BUILDKITE_COMMIT"], env["BUILDKITE_PULL_REQUEST"] = sha, pr
+		if err := w.prepare(t.Context(), env); err != nil {
+			t.Fatal(err)
+		}
+		plan, err := os.ReadFile(filepath.Join(home, "parent"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return strings.TrimSpace(string(plan))
+	}
+	finish := func() {
+		t.Helper()
+		cmd := exec.Command("scripts/hooks/post-bootstrap")
+		cmd.Env = []string{"HOME=" + home, "SMOLKITE_WORKER=1", "BUILDKITE_JOB_ID=" + env["BUILDKITE_JOB_ID"]}
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("post-bootstrap: %v %s", err, out)
+		}
+	}
+	checkDeleted := func(want string) {
+		t.Helper()
+		w.mu.Lock()
+		defer w.mu.Unlock()
+		if got := strings.Join(deleted, ","); got != want {
+			t.Fatalf("deleted %q, want %q", got, want)
+		}
+	}
+	warm := start("first", "main", main, "false")
+	finish()
+	other := start("pr", "topic", head, "42")
+	if len(created) != 2 || created[1] != other+" "+next || other == warm {
+		t.Fatalf("PR needs its own clean image: created %v, plan %s", created, other)
+	}
+	// Neither a late callback nor an idle tick owns this job's VM.
+	srv.Handler.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, "/finish/first", nil))
+	if err := w.maintain(t.Context(), time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	checkDeleted("")
+	finish()
+	checkDeleted(other)
+	if got := start("again", "main", main, "false"); got != warm || len(created) != 2 || len(trained) != 1 || trained[0] != main {
+		t.Fatalf("main changed from %s to %s: created %v, prepared %v", warm, got, created, trained)
+	}
+	finish()
+
+	// A topic image that won't fit must not evict either of main's disks.
+	w.storeBytes = 1
+	env["BUILDKITE_JOB_ID"], env["BUILDKITE_BRANCH"], env["BUILDKITE_COMMIT"] = "large", "topic", head
+	if err := w.prepare(t.Context(), env); err == nil || !strings.Contains(err.Error(), "disk budget") {
+		t.Fatalf("expected a disk budget rejection, got %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(home, "parent")); !os.IsNotExist(err) {
+		t.Fatal("published a plan for an oversized image")
+	}
+	if len(created) != 3 {
+		t.Fatalf("expected a fresh temporary image, created %v", created)
+	}
+	checkDeleted(other + "," + strings.Fields(created[2])[0])
+	w.storeBytes = 0
+	if got := start("last", "main", main, "false"); got != warm {
+		t.Fatalf("disk rejection replaced %s with %s", warm, got)
+	}
+}
+
+func TestImageCleanup(t *testing.T) {
+	repo, env := fixture(t)
+	git(t, repo, "switch", "-qc", "topic")
+	env["BUILDKITE_BRANCH"] = "topic"
+	env["BUILDKITE_COMMIT"] = commit(t, repo, ".buildkite/smolkite.yml", "checkout: snapshot\nimage: web\n")
+	for _, failure := range []string{"setup", "finish", "missing hook"} {
+		t.Run(failure, func(t *testing.T) {
+			home := t.TempDir()
+			m := &mirror{dir: filepath.Join(home, "mirror"), remote: repo, project: project{
+				Repository: "example/repo", Branch: "main", Images: map[string]string{"web": nodeImage},
+			}}
+			w := worker{home: home, projects: map[string]*mirror{pipeline: m}}
+			var live string
+			blocked := failure != "missing hook"
+			w.machine = func(ctx context.Context, args ...string) *exec.Cmd {
+				switch args[0] {
+				case "create":
+					live = args[2]
+				case "start":
+					if failure == "setup" {
+						return exec.CommandContext(ctx, "false")
+					}
+				case "delete":
+					if live == "" || args[2] != live || args[len(args)-1] != "--cascade" {
+						t.Fatalf("unexpected cleanup %v for %s", args, live)
+					}
+					if blocked {
+						return exec.CommandContext(ctx, "false")
+					}
+					live = ""
+				case "ls":
+					if live != "" {
+						return exec.CommandContext(ctx, "echo", `[{"name":"`+live+`","state":"running"}]`)
+					}
+					return exec.CommandContext(ctx, "echo", `[{"name":"base","state":"running"}]`)
+				}
+				return exec.CommandContext(ctx, "true")
+			}
+			err := w.prepare(t.Context(), env)
+			if (err != nil) != (failure == "setup") || live == "" {
+				t.Fatalf("expected an outstanding image after %s, got %q: %v", failure, live, err)
+			}
+			switch failure {
+			case "finish":
+				srv, err := w.serve()
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer srv.Close()
+				res := httptest.NewRecorder()
+				srv.Handler.ServeHTTP(res, httptest.NewRequest(http.MethodPost, "/finish/job1", nil))
+				if res.Code != http.StatusInternalServerError {
+					t.Fatalf("cleanup returned HTTP %d", res.Code)
+				}
+			case "missing hook":
+				grantJob(t, home, "job1", pipeline, "topic", "false", "")
+				if err := w.maintain(t.Context(), time.Now()); err != nil || live == "" {
+					t.Fatalf("interrupted an active job: %v", err)
+				}
+				// The agent unlinks its env file even if the hook never ran.
+				if err := os.Remove(filepath.Join(home, "job1.json")); err != nil {
+					t.Fatal(err)
+				}
+				if err := w.maintain(t.Context(), time.Now()); err != nil || live != "" {
+					t.Fatalf("idle worker kept %s after job cleanup: %v", live, err)
+				}
+				return
+			}
+			next := map[string]string{"BUILDKITE_JOB_ID": "job2"}
+			if err := w.prepare(t.Context(), next); !errors.Is(err, errNoFallback) {
+				t.Fatalf("admitted another job with %s still running: %v", live, err)
+			}
+			blocked = false
+			if err := w.prepare(t.Context(), next); err != nil || live != "" {
+				t.Fatalf("retry left %s: %v", live, err)
+			}
+		})
 	}
 }

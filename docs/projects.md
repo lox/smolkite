@@ -109,6 +109,12 @@ downloaded. The job also starts clean if the inputs differ or you omit
 `prepare`. [Validate the recipe locally](development.md#validate-a-project)
 before routing builds to the worker.
 
+You can try another approved image on a branch or a verified PR. For example,
+if `main` uses `ci` and your PR selects `ci-next`, each PR job starts with a
+clean `ci-next` VM. Smolkite deletes it after the job and keeps `main`'s
+prepared disk for the next build. To reuse a prepared `ci-next` environment,
+make it the default branch's image.
+
 ## Prepare tools and dependencies once
 
 When many jobs spend time restoring the same files, prepare a VM from the

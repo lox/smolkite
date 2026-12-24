@@ -36,8 +36,9 @@ func (w *worker) machines(ctx context.Context) ([]machineInfo, error) {
 	return machines, nil
 }
 
-func (w *worker) deleteParent(ctx context.Context, name string) error {
-	if err := w.machine(ctx, "delete", "--name", name, "--force").Run(); err != nil {
+func (w *worker) deleteParent(ctx context.Context, name string, flags ...string) error {
+	args := append([]string{"delete", "--name", name, "--force"}, flags...)
+	if err := w.machine(ctx, args...).Run(); err != nil {
 		// SmolVM also fails delete when a refused branch never existed.
 		// Don't start a fallback if the installer could still be running.
 		machines, listErr := w.machines(ctx)

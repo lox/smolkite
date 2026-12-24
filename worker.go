@@ -22,6 +22,7 @@ type worker struct {
 	projects               map[string]*mirror
 	machine                func(context.Context, ...string) *exec.Cmd
 	mu                     sync.Mutex
+	temporary, owner       string
 	storeBytes, minFreeGiB uint64
 	minMemoryMiB           uint64
 	reserveCgroup          bool
@@ -46,6 +47,17 @@ func (w *worker) serve() (*http.Server, error) {
 			http.Error(res, "job rejected", http.StatusForbidden)
 		}
 	})
+	mux.HandleFunc("POST /finish/{job}", func(res http.ResponseWriter, r *http.Request) {
+		w.mu.Lock()
+		defer w.mu.Unlock()
+		if w.owner != r.PathValue("job") {
+			return
+		}
+		if err := w.dropTemporary(r.Context()); err != nil {
+			log.Printf("cleaning up %s: %v", w.owner, err)
+			http.Error(res, "cleanup failed", http.StatusInternalServerError)
+		}
+	})
 	srv := &http.Server{Handler: mux, ReadTimeout: 5 * time.Second}
 	go func() {
 		if err := srv.Serve(l); err != http.ErrServerClosed {
@@ -62,19 +74,16 @@ func (w *worker) prepare(ctx context.Context, env map[string]string) error {
 	// pull, one recipe and a clean restart from the time we own the slot.
 	ctx, cancel := context.WithTimeout(ctx, imageTimeout+prepareTimeout+3*time.Minute)
 	defer cancel()
-	pack := filepath.Join(w.home, "checkout.pack")
-	plan := filepath.Join(w.home, "parent")
-	for _, path := range []string{plan, pack} {
-		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return err
-		}
+	// The previous job's post-bootstrap hook may have failed or timed out.
+	if err := w.clearJob(ctx); err != nil {
+		return err
 	}
 	parent, image := "base", ""
 	m := w.projects[env["BUILDKITE_PIPELINE_ID"]]
 	if m != nil && (m.TokenFile != "" || env["BUILDKITE_TAG"] == "") {
 		start := time.Now()
 		m.used = start
-		snap, err := m.snapshot(ctx, env, pack)
+		snap, err := m.snapshot(ctx, env, filepath.Join(w.home, "checkout.pack"))
 		if err != nil {
 			if w.validating || m.TokenFile != "" || env["BUILDKITE_PULL_REQUEST"] == "false" || errors.Is(err, errImage) {
 				return err
@@ -85,7 +94,13 @@ func (w *worker) prepare(ctx context.Context, env map[string]string) error {
 			image = snap.image
 			sha := env["BUILDKITE_COMMIT"]
 			log.Printf("snapshot %s %.12s in %s", m.Repository, sha, time.Since(start).Round(time.Millisecond))
-			parent, err = w.selectParent(ctx, m, snap.base, sha, time.Now())
+			config, err := m.config(ctx, snap.base)
+			if image != "" && (err != nil || image != config.Image) {
+				return w.prepareTemporary(ctx, m, image, env["BUILDKITE_JOB_ID"])
+			}
+			if err == nil {
+				parent, err = w.selectParent(ctx, m, snap.base, sha, config, time.Now())
+			}
 			if errors.Is(err, errNoFallback) {
 				return err
 			}
@@ -113,5 +128,49 @@ func (w *worker) prepare(ctx context.Context, env map[string]string) error {
 		}
 		parent = "base" // An oversized preparation was itself the last victim.
 	}
-	return os.WriteFile(plan, []byte(parent+"\n"), 0600)
+	return os.WriteFile(filepath.Join(w.home, "parent"), []byte(parent+"\n"), 0600)
+}
+
+// Only the default branch owns the retained image and its prepared branch.
+// A different image must fit alongside them without triggering eviction.
+func (w *worker) prepareTemporary(ctx context.Context, m *mirror, image, job string) error {
+	name, err := w.newImage(ctx, m, image)
+	if err != nil {
+		return err
+	}
+	w.temporary, w.owner = name, job
+	over, err := w.overBudget()
+	if err == nil && over {
+		err = errors.New("temporary image exceeds worker disk budget")
+	}
+	if err == nil {
+		err = os.WriteFile(filepath.Join(w.home, "parent"), []byte(name+"\n"), 0600)
+	}
+	if err != nil {
+		return errors.Join(err, w.clearJob(ctx))
+	}
+	return nil
+}
+
+func (w *worker) clearJob(ctx context.Context) error {
+	for _, file := range []string{"parent", "checkout.pack"} {
+		if err := os.Remove(filepath.Join(w.home, file)); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+	}
+	return w.dropTemporary(ctx)
+}
+
+func (w *worker) dropTemporary(ctx context.Context) error {
+	if w.temporary == "" {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 20*time.Second)
+	defer cancel()
+	// The agent normally deletes the child first. Include it if that failed.
+	if err := w.deleteParent(ctx, w.temporary, "--cascade"); err != nil {
+		return err
+	}
+	w.temporary, w.owner = "", ""
+	return nil
 }

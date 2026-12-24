@@ -56,10 +56,9 @@ func (m *mirror) inputs(ctx context.Context, sha string, paths []string) ([32]by
 	return sha256.Sum256(data), nil
 }
 
-func (w *worker) selectParent(ctx context.Context, m *mirror, base, job string, now time.Time) (string, error) {
-	config, err := m.config(ctx, base)
-	if err != nil || config.Checkout != "snapshot" || config.Prepare == nil {
-		return "base", err
+func (w *worker) selectParent(ctx context.Context, m *mirror, base, job string, config projectConfig, now time.Time) (string, error) {
+	if config.Checkout != "snapshot" || config.Prepare == nil {
+		return "base", nil
 	}
 	key, err := m.inputs(ctx, base, config.Prepare.Inputs)
 	if err != nil {
@@ -104,20 +103,28 @@ func (w *worker) cleanImage(ctx context.Context, m *mirror, image string) (strin
 		}
 	}
 	if m.clean == nil {
-		if err := w.parkOthers(ctx, "base"); err != nil {
+		name, err := w.newImage(ctx, m, image)
+		if err != nil {
 			return "", err
-		}
-		name := "parent-" + strings.ToLower(rand.Text())
-		setup, cancel := context.WithTimeout(ctx, imageTimeout)
-		defer cancel()
-		for _, args := range w.imageSteps(name, image, m.Images[image]) {
-			if err := w.machine(setup, args...).Run(); err != nil {
-				return "", w.failedParent(ctx, name, args[0], err)
-			}
 		}
 		m.clean = &generation{name: name, image: image}
 	}
 	return w.activate(ctx, m, m.clean)
+}
+
+func (w *worker) newImage(ctx context.Context, m *mirror, image string) (string, error) {
+	if err := w.parkOthers(ctx, "base"); err != nil {
+		return "", err
+	}
+	name := "parent-" + strings.ToLower(rand.Text())
+	setup, cancel := context.WithTimeout(ctx, imageTimeout)
+	defer cancel()
+	for _, args := range w.imageSteps(name, image, m.Images[image]) {
+		if err := w.machine(setup, args...).Run(); err != nil {
+			return "", w.failedParent(ctx, name, args[0], err)
+		}
+	}
+	return name, nil
 }
 
 func (w *worker) activate(ctx context.Context, m *mirror, p *generation) (string, error) {
@@ -187,9 +194,9 @@ func (w *worker) buildParent(ctx context.Context, m *mirror, image, base string)
 }
 
 func (w *worker) failedParent(ctx context.Context, name, step string, err error) error {
-	cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 20*time.Second)
-	defer cancel()
-	return errors.Join(fmt.Errorf("prepare %s: %w", step, err), w.deleteParent(cleanup, name))
+	// This VM never became a retained parent. Remember it if deletion fails.
+	w.temporary = name
+	return errors.Join(fmt.Errorf("prepare %s: %w", step, err), w.dropTemporary(ctx))
 }
 
 func (w *worker) discard(ctx context.Context, m *mirror, p *generation) error {
@@ -243,6 +250,27 @@ func (w *worker) maintain(ctx context.Context, now time.Time) error {
 	defer cancel()
 	// The host post-bootstrap hook removes this only after child cleanup.
 	if _, err := os.Stat(filepath.Join(w.home, "parent")); !errors.Is(err, fs.ErrNotExist) {
+		if err != nil || w.owner == "" {
+			return err
+		}
+		// A dangling grant proves the agent finished without the hook. An
+		// absent grant doesn't: pre-bootstrap creates it after preparation.
+		grant := filepath.Join(w.home, "grant-"+w.owner)
+		target, err := os.Readlink(grant)
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if _, err := os.Stat(target); !errors.Is(err, fs.ErrNotExist) {
+			return err
+		}
+		if err := os.Remove(grant); err != nil {
+			return err
+		}
+	}
+	if err := w.clearJob(ctx); err != nil {
 		return err
 	}
 	if err := w.reconcile(ctx); err != nil {
@@ -258,8 +286,12 @@ func (w *worker) maintain(ctx context.Context, now time.Time) error {
 		p := m.parent
 		if p != nil && !now.Before(p.refresh) {
 			base, err := m.fetch(ctx, m.Branch, "")
+			var config projectConfig
 			if err == nil {
-				_, err = w.selectParent(ctx, m, base, "", now)
+				config, err = m.config(ctx, base)
+			}
+			if err == nil {
+				_, err = w.selectParent(ctx, m, base, "", config, now)
 			}
 			if err != nil {
 				log.Printf("refresh %s: %v", m.Repository, err)

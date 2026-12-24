@@ -69,8 +69,15 @@ The cgroup limit remains essential.
 For each image project, the worker keeps one clean disk and at most one
 prepared branch. Both VMs run briefly while SmolVM creates the branch. The
 worker stops the clean VM before running the installer. Nightly refreshes
-reuse the clean disk. Switching image aliases or evicting the project removes
-the prepared branch before its source.
+reuse the clean disk. When the default branch switches images or the worker
+evicts the project, it deletes the prepared branch before its source.
+
+A job that selects a different approved image gets a temporary VM. The worker
+stops the retained VMs and checks both disk thresholds after setting up the
+temporary image. If it doesn't fit, the worker rejects the job and removes
+the temporary image instead of evicting projects. The agent's post-bootstrap
+hook requests cleanup even when the job fails. If cleanup fails, the worker
+retries before it lets another job run.
 
 Once the worker has the slot, it allows up to 13 minutes for job setup or
 12 minutes for a nightly refresh, including Git, image setup and preparation.
