@@ -103,3 +103,24 @@ func TestRecoverAbandonedMachines(t *testing.T) {
 		t.Fatal("unusable base did not trigger recovery")
 	}
 }
+
+func TestRemoveImages(t *testing.T) {
+	var deleted []string
+	w := worker{machine: func(ctx context.Context, args ...string) *exec.Cmd {
+		if args[0] == "ls" {
+			return exec.CommandContext(ctx, "echo", `[
+				{"name":"parent-clean","parent_machine":null},
+				{"name":"parent-warm","parent_machine":"parent-clean"},
+				{"name":"bk-crashed","parent_machine":"parent-warm"},
+				{"name":"parent-incomplete","parent_machine":null}]`)
+		}
+		deleted = append(deleted, strings.Join(args, " "))
+		return exec.CommandContext(ctx, "true")
+	}}
+	if err := w.removeImages(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Join(deleted, ",") != "delete --name parent-clean --force --cascade,delete --name parent-incomplete --force --cascade" {
+		t.Fatalf("expected one cascade per image root, got %v", deleted)
+	}
+}

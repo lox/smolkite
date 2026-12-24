@@ -99,10 +99,14 @@ wget, CA certificates and `/usr/bin/python3` with PyYAML. Keep `/usr/local/bin`
 on `PATH` for the agent and hooks. Include mise if the recipe uses it. Smolkite
 doesn't install the Alpine tool bundle in images.
 
-An image needs a verified snapshot. A missing approval, a failed pull or an
-unverified checkout requesting an image fails the job. If preparation fails,
-the inputs differ or you omit `prepare`, the job gets a clean copy of the
-same image. [Validate the recipe locally](development.md#validate-a-project)
+An image needs a verified snapshot and approval for that pipeline. On a cold
+worker, Smolkite allows five minutes to pull the image and install the agent
+and hooks. If the pull fails, Smolkite rejects the job without retrying.
+
+Smolkite runs `prepare` in a separate copy. If the recipe fails or times out,
+Smolkite deletes that copy and starts the job from the clean image it already
+downloaded. The job also starts clean if the inputs differ or you omit
+`prepare`. [Validate the recipe locally](development.md#validate-a-project)
 before routing builds to the worker.
 
 ## Prepare tools and dependencies once
@@ -147,9 +151,9 @@ restart starts cold.
 Prepared jobs skip both archive restore and save. A different input on a
 topic branch, a missing input, or a failed preparation uses a clean VM
 and the usual `.buildkite/cache.yml` hooks for branch builds. `setup` still
-runs in every job. Preparation has a five-minute deadline. A failed Git
-verification rejects a mapped branch build. Malformed guest configuration
-still fails setup.
+runs in every job. The preparation script gets its own five minutes, starting
+after Smolkite copies the Git pack into the VM. A failed Git verification
+rejects a mapped branch build. Malformed guest configuration still fails setup.
 
 ## Run Smolkite's own tests in a VM
 

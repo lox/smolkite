@@ -43,8 +43,7 @@ func (w *worker) guestScripts(name string) [][]string {
 	}
 }
 
-// Use an independent disk for each clean or prepared image. In particular a
-// refresh doesn't need to start a second project VM alongside its installer.
+// Only the clean source pulls the image. Recipes and jobs run in branches.
 func (w *worker) imageSteps(name, alias, ref string) [][]string {
 	// OCI layers and writes live on storage, not the Alpine overlay.
 	create := []string{"create", "--name", name, "--image", ref, "--user", "0", "--workdir", "/", "--env", "HOME=/root",

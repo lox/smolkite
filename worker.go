@@ -41,9 +41,7 @@ func (w *worker) serve() (*http.Server, error) {
 			http.Error(res, "invalid job", http.StatusBadRequest)
 			return
 		}
-		ctx, cancel := context.WithTimeout(r.Context(), 8*time.Minute)
-		defer cancel()
-		if err := w.prepare(ctx, env); err != nil {
+		if err := w.prepare(r.Context(), env); err != nil {
 			log.Printf("preparing %s: %v", r.PathValue("job"), err)
 			http.Error(res, "job rejected", http.StatusForbidden)
 		}
@@ -60,6 +58,10 @@ func (w *worker) serve() (*http.Server, error) {
 func (w *worker) prepare(ctx context.Context, env map[string]string) error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	// A nightly refresh may have held the lock. Budget for Git, one image
+	// pull, one recipe and a clean restart from the time we own the slot.
+	ctx, cancel := context.WithTimeout(ctx, imageTimeout+prepareTimeout+3*time.Minute)
+	defer cancel()
 	pack := filepath.Join(w.home, "checkout.pack")
 	plan := filepath.Join(w.home, "parent")
 	for _, path := range []string{plan, pack} {
@@ -84,6 +86,9 @@ func (w *worker) prepare(ctx context.Context, env map[string]string) error {
 			sha := env["BUILDKITE_COMMIT"]
 			log.Printf("snapshot %s %.12s in %s", m.Repository, sha, time.Since(start).Round(time.Millisecond))
 			parent, err = w.selectParent(ctx, m, snap.base, sha, time.Now())
+			if errors.Is(err, errNoFallback) {
+				return err
+			}
 			if err != nil {
 				log.Printf("%s: skipping preparation: %v", m.Repository, err)
 				parent = "base"

@@ -16,7 +16,10 @@ import (
 	"time"
 )
 
-type machineInfo struct{ Name, State string }
+type machineInfo struct {
+	Name, State string
+	Parent      string `json:"parent_machine"`
+}
 
 func (w *worker) machines(ctx context.Context) ([]machineInfo, error) {
 	data, err := w.machine(ctx, "ls", "--json").Output()
@@ -31,6 +34,18 @@ func (w *worker) machines(ctx context.Context) ([]machineInfo, error) {
 		return nil, errors.New("missing machine inventory")
 	}
 	return machines, nil
+}
+
+func (w *worker) deleteParent(ctx context.Context, name string) error {
+	if err := w.machine(ctx, "delete", "--name", name, "--force").Run(); err != nil {
+		// SmolVM also fails delete when a refused branch never existed.
+		// Don't start a fallback if the installer could still be running.
+		machines, listErr := w.machines(ctx)
+		if listErr != nil || slices.ContainsFunc(machines, func(vm machineInfo) bool { return vm.Name == name }) {
+			return fmt.Errorf("%w: discard %s: %w", errNoFallback, name, errors.Join(err, listErr))
+		}
+	}
+	return nil
 }
 
 // Only run between jobs, in this worker's private HOME. An interrupted CLI
@@ -79,15 +94,15 @@ func (w *worker) reconcile(ctx context.Context) error {
 	return nil
 }
 
-// Image machines are independent roots, not descendants of the Alpine base.
-// Sweep the private inventory on shutdown, including interrupted preparations.
+// Each image root owns its prepared branches. Cascade once per root, even
+// if the inventory lists a child after the parent that will remove it.
 func (w *worker) removeImages(ctx context.Context) error {
 	machines, err := w.machines(ctx)
 	if err != nil {
 		return err
 	}
 	for _, vm := range machines {
-		if strings.HasPrefix(vm.Name, "parent-") {
+		if vm.Parent == "" && strings.HasPrefix(vm.Name, "parent-") {
 			err = errors.Join(err, w.machine(ctx, "delete", "--name", vm.Name, "--force", "--cascade").Run())
 		}
 	}

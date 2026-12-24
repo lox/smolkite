@@ -1,13 +1,18 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -79,6 +84,103 @@ func TestImageApprovalScope(t *testing.T) {
 	}
 }
 
+func TestColdImage(t *testing.T) {
+	repo, env := fixture(t)
+	commit(t, repo, "lock", "one")
+	env["BUILDKITE_COMMIT"] = commit(t, repo, ".buildkite/smolkite.yml", "image: web\n"+recipe)
+	body, err := json.Marshal(env)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name          string
+		pull, prepare time.Duration
+		refresh       bool
+	}{
+		{"slow pull and recipe", 270 * time.Second, 299 * time.Second, false},
+		{"recipe timeout", 270 * time.Second, 301 * time.Second, false},
+		{"pull timeout", 301 * time.Second, 0, false},
+		{"nightly refresh", 270 * time.Second, 299 * time.Second, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := &mirror{dir: t.TempDir(), remote: repo, project: project{
+				Repository: "example/repo", Branch: "main", Images: map[string]string{"web": nodeImage},
+			}}
+			w := worker{home: t.TempDir(), projects: map[string]*mirror{pipeline: m}}
+			srv, err := w.serve()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer srv.Close()
+			synctest.Test(t, func(t *testing.T) {
+				var pulls int
+				var pending, clean, trained, deleted string
+				w.machine = func(ctx context.Context, args ...string) *exec.Cmd {
+					var delay time.Duration
+					switch {
+					case args[0] == "ls":
+						return exec.CommandContext(ctx, "echo", `[{"name":"base","state":"running"},{"name":"parent-old","state":"stopped"}]`)
+					case args[0] == "create":
+						pending = args[2]
+					case args[0] == "start" && args[2] == pending:
+						pulls++
+						clean, pending = pending, ""
+						delay = tc.pull
+					case args[0] == "cp" && strings.HasSuffix(args[2], ":/tmp/prepare.pack"):
+						delay = 2 * time.Second
+					case args[0] == "exec" && args[4] == "/usr/local/bin/smolkite-prepare":
+						trained = args[2]
+						deadline, _ := ctx.Deadline()
+						if left := time.Until(deadline); left != 5*time.Minute {
+							t.Errorf("recipe has %s left after a %s pull", left, tc.pull)
+						}
+						delay = tc.prepare
+					case args[0] == "stop" && args[2] == trained:
+						delay = 2 * time.Second
+					case args[0] == "delete":
+						deleted = args[2]
+					}
+					select {
+					case <-ctx.Done():
+					case <-time.After(delay):
+					}
+					return exec.CommandContext(ctx, "true")
+				}
+				if tc.refresh {
+					m.parent = &generation{name: "parent-old", stopped: true}
+					if err := w.maintain(t.Context(), time.Now()); err != nil {
+						t.Fatal(err)
+					}
+					if pulls != 1 || deleted != "parent-old" || m.parent == nil || m.parent.name != trained || !m.parent.stopped {
+						t.Fatalf("refresh: %d pulls, deleted %q, trained %q, parent %v", pulls, deleted, trained, m.parent)
+					}
+					return
+				}
+				req := httptest.NewRequest(http.MethodPost, "/prepare/job1", bytes.NewReader(body))
+				res := httptest.NewRecorder()
+				srv.Handler.ServeHTTP(res, req)
+				plan, err := os.ReadFile(filepath.Join(w.home, "parent"))
+				if pulls != 1 {
+					t.Errorf("got %d pulls, want one", pulls)
+				}
+				if tc.pull > 5*time.Minute {
+					if res.Code != http.StatusForbidden || !os.IsNotExist(err) || trained != "" || deleted != clean {
+						t.Fatalf("failed pull: HTTP %d, plan %q, trained %q, deleted %q", res.Code, plan, trained, deleted)
+					}
+					return
+				}
+				want, discard := trained, ""
+				if tc.prepare > 5*time.Minute {
+					want, discard = clean, trained
+				}
+				if res.Code != http.StatusOK || trained == "" || trained == clean || string(plan) != want+"\n" || deleted != discard {
+					t.Fatalf("HTTP %d, plan %q, trained %q, clean %q, deleted %q", res.Code, plan, trained, clean, deleted)
+				}
+			})
+		})
+	}
+}
+
 func TestProjectImage(t *testing.T) {
 	repo, env := fixture(t)
 	home := t.TempDir()
@@ -96,6 +198,12 @@ func TestProjectImage(t *testing.T) {
 		call := strings.Join(args, " ")
 		calls = append(calls, call)
 		if args[0] == "ls" {
+			if fail == "branch" {
+				return exec.CommandContext(ctx, "echo", `[{"name":"`+m.clean.name+`","state":"running"}]`)
+			}
+			if fail == "delete" {
+				return exec.CommandContext(ctx, "echo", `[{"name":"`+deleted[len(deleted)-1]+`","state":"running"}]`)
+			}
 			return exec.CommandContext(ctx, "echo", `[{"name":"base","state":"running"},
 				{"name":"`+m.parent.name+`","state":"stopped"},{"name":"`+m.clean.name+`","state":"running"}]`)
 		}
@@ -109,10 +217,16 @@ func TestProjectImage(t *testing.T) {
 		}
 		if args[0] == "delete" {
 			deleted = append(deleted, args[2])
+			if fail == "branch" {
+				return exec.CommandContext(ctx, "false") // SmolVM reports a missing machine.
+			}
 		}
 		if strings.Contains(call, " -- /usr/local/bin/smolkite-prepare ") {
+			if m.clean == nil || !m.clean.stopped || args[2] == m.clean.name {
+				t.Fatal("preparation must run in a branch with its clean source parked")
+			}
 			trained = append(trained, args[len(args)-1])
-			if fail == "prepare" {
+			if fail == "prepare" || fail == "delete" {
 				return exec.CommandContext(ctx, "false")
 			}
 		}
@@ -158,8 +272,11 @@ func TestProjectImage(t *testing.T) {
 	env["BUILDKITE_BRANCH"] = "topic"
 	changed := commit(t, repo, "lock", "two")
 	cold := job(changed, true)
-	if cold == "base" || cold == warm || job(changed, true) != cold || len(trained) != 1 || len(created) != 2 {
+	if cold != created[0] || cold == warm || job(changed, true) != cold || len(trained) != 1 || len(created) != 1 {
 		t.Fatalf("changed input needs a clean copy of the same image: %v", calls)
+	}
+	if !strings.Contains(strings.Join(calls, "\n"), "branch --from "+cold+" --name "+warm+" --branchable\nstop --name "+cold) {
+		t.Fatal("did not branch from the clean image and park it before preparation")
 	}
 	if job(main, true) != warm || len(trained) != 1 {
 		t.Fatal("a branch with different inputs replaced the prepared environment")
@@ -195,13 +312,14 @@ func TestProjectImage(t *testing.T) {
 	if err := w.maintain(t.Context(), m.used.Add(24*time.Hour)); err != nil {
 		t.Fatal(err)
 	}
-	if len(trained) != 2 || trained[1] != main || !m.parent.stopped || !m.clean.stopped || len(deleted) != 1 || deleted[0] != warm {
+	if len(created) != 1 || len(trained) != 2 || trained[1] != main || !m.parent.stopped || !m.clean.stopped || len(deleted) != 1 || deleted[0] != warm {
 		t.Fatal("nightly refresh did not replace just the prepared image from main")
 	}
+	refreshed := m.parent.name
 	w.storeBytes = 1
 	job(changed, false)
-	if len(deleted) != 3 {
-		t.Fatalf("expected both image disks evicted, deleted %v", deleted)
+	if len(deleted) != 3 || deleted[1] != refreshed || deleted[2] != cold {
+		t.Fatalf("expected prepared disk evicted before its source, deleted %v", deleted)
 	}
 	w.storeBytes = 0
 	fail = "start"
@@ -209,9 +327,42 @@ func TestProjectImage(t *testing.T) {
 	if len(deleted) != 4 {
 		t.Fatalf("failed image start left a machine: %v", calls)
 	}
+	fail = "stop"
+	created, deleted, trained = nil, nil, nil
+	job(main, false)
+	if len(created) != 1 || len(trained) != 0 || len(deleted) != 2 || deleted[0] == created[0] || deleted[1] != created[0] {
+		t.Fatalf("failed source stop must discard the branch then the source: created %v, trained %v, deleted %v", created, trained, deleted)
+	}
 	fail = "prepare"
 	created, deleted = nil, nil
-	if got := job(main, true); len(created) != 2 || len(deleted) != 1 || deleted[0] != created[0] || got != created[1] {
+	if got := job(main, true); len(created) != 1 || len(deleted) != 1 || deleted[0] == created[0] || got != created[0] {
 		t.Fatalf("failed preparation must fall back to a clean copy of the approved image, got %s (created %v, deleted %v)", got, created, deleted)
+	}
+	fail = ""
+	warm = job(main, true)
+	if len(created) != 1 || warm == created[0] || warm == deleted[0] || warm == "base" {
+		t.Fatal("retry must prepare a new branch from the original image")
+	}
+	m.Images["next"] = nodeImage
+	other := job(commit(t, repo, config, "checkout: snapshot\nimage: next\n"), true)
+	if len(deleted) != 3 || deleted[1] != warm || deleted[2] != created[0] || len(created) != 2 || other != created[1] {
+		t.Fatalf("image switch must retire the dependent before its source: created %v, deleted %v", created, deleted)
+	}
+	warm = job(main, true)
+	cold = job(changed, true)
+	fail = "stop"
+	calls, deleted = nil, nil
+	job(main, false)
+	if strings.Join(deleted, ",") != warm+","+cold || strings.Contains(strings.Join(calls, "\n"), "start --name") {
+		t.Fatalf("tried to activate a prepared image after losing its source: %v", calls)
+	}
+	fail = "branch"
+	if got := job(main, true); got != m.clean.name {
+		t.Fatal("a refused branch left no installer, so the clean image should still be usable")
+	}
+	fail = "delete"
+	job(main, false)
+	if m.clean == nil || !m.clean.stopped || m.parent != nil {
+		t.Fatal("a failed installer could still be running, so the source must stay parked")
 	}
 }

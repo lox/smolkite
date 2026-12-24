@@ -15,6 +15,13 @@ import (
 	"time"
 )
 
+const (
+	imageTimeout   = 5 * time.Minute
+	prepareTimeout = 5 * time.Minute
+)
+
+var errNoFallback = errors.New("no safe preparation fallback")
+
 type generation struct {
 	name    string
 	image   string
@@ -97,11 +104,18 @@ func (w *worker) cleanImage(ctx context.Context, m *mirror, image string) (strin
 		}
 	}
 	if m.clean == nil {
-		p, err := w.buildParent(ctx, m, image, "")
-		if err != nil {
+		if err := w.parkOthers(ctx, "base"); err != nil {
 			return "", err
 		}
-		m.clean = p
+		name := "parent-" + strings.ToLower(rand.Text())
+		setup, cancel := context.WithTimeout(ctx, imageTimeout)
+		defer cancel()
+		for _, args := range w.imageSteps(name, image, m.Images[image]) {
+			if err := w.machine(setup, args...).Run(); err != nil {
+				return "", w.failedParent(ctx, name, args[0], err)
+			}
+		}
+		m.clean = &generation{name: name, image: image}
 	}
 	return w.activate(ctx, m, m.clean)
 }
@@ -127,42 +141,66 @@ func (w *worker) activate(ctx context.Context, m *mirror, p *generation) (string
 }
 
 func (w *worker) buildParent(ctx context.Context, m *mirror, image, base string) (*generation, error) {
-	if err := w.parkOthers(ctx, "base"); err != nil {
+	// Never train on a job branch, its environment or a previous generation.
+	pack := filepath.Join(w.home, "prepare.pack")
+	if err := m.pack(ctx, base, pack); err != nil {
 		return nil, err
 	}
-	name := "parent-" + strings.ToLower(rand.Text())
-	steps := [][]string{{"branch", "--from", "base", "--name", name, "--branchable"}}
+	defer os.Remove(pack)
+	source := "base"
 	if image != "" {
-		steps = w.imageSteps(name, image, m.Images[image])
-	}
-	if base != "" {
-		// Never train on a job branch, its environment or a previous generation.
-		pack := filepath.Join(w.home, "prepare.pack")
-		if err := m.pack(ctx, base, pack); err != nil {
-			return nil, err
+		var err error
+		source, err = w.cleanImage(ctx, m, image)
+		if err != nil {
+			return nil, fmt.Errorf("%w: clean image: %w", errNoFallback, err)
 		}
-		defer os.Remove(pack)
-		steps = append(steps,
-			[]string{"cp", pack, name + ":/tmp/prepare.pack"},
-			[]string{"exec", "--name", name, "--", "/usr/local/bin/smolkite-prepare", base},
-			// Seal only the disk. Don't branch from the compiler's RAM or daemons.
-			[]string{"stop", "--name", name})
+	} else if err := w.parkOthers(ctx, "base"); err != nil {
+		return nil, err
 	}
-	prep, cancel := context.WithTimeout(ctx, 5*time.Minute)
+
+	name := "parent-" + strings.ToLower(rand.Text())
+	if err := w.machine(ctx, "branch", "--from", source, "--name", name, "--branchable").Run(); err != nil {
+		return nil, w.failedParent(ctx, name, "branch", err)
+	}
+	if image != "" {
+		// A live branch has its own writable disk. Park the clean source
+		// before the installer needs RAM, and keep it for cold jobs.
+		if err := w.machine(ctx, "stop", "--name", source).Run(); err != nil {
+			err = w.failedParent(ctx, name, "stop source", err)
+			return nil, errors.Join(errNoFallback, err, w.discard(ctx, m, m.clean))
+		}
+		m.clean.stopped = true
+	}
+	if err := w.machine(ctx, "cp", pack, name+":/tmp/prepare.pack").Run(); err != nil {
+		return nil, w.failedParent(ctx, name, "cp", err)
+	}
+	prep, cancel := context.WithTimeout(ctx, prepareTimeout)
 	defer cancel()
-	for _, args := range steps {
-		if err := w.machine(prep, args...).Run(); err != nil {
-			cleanup, stop := context.WithTimeout(context.WithoutCancel(ctx), 20*time.Second)
-			defer stop()
-			return nil, errors.Join(fmt.Errorf("prepare %s: %w", args[0], err), w.machine(cleanup, "delete", "--name", name, "--force").Run())
-		}
+	if err := w.machine(prep, "exec", "--name", name, "--", "/usr/local/bin/smolkite-prepare", base).Run(); err != nil {
+		return nil, w.failedParent(ctx, name, "exec", err)
 	}
-	return &generation{name: name, image: image, stopped: base != ""}, nil
+	// Seal only the disk. Don't branch from the compiler's RAM or daemons.
+	if err := w.machine(ctx, "stop", "--name", name).Run(); err != nil {
+		return nil, w.failedParent(ctx, name, "stop", err)
+	}
+	return &generation{name: name, image: image, stopped: true}, nil
+}
+
+func (w *worker) failedParent(ctx context.Context, name, step string, err error) error {
+	cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 20*time.Second)
+	defer cancel()
+	return errors.Join(fmt.Errorf("prepare %s: %w", step, err), w.deleteParent(cleanup, name))
 }
 
 func (w *worker) discard(ctx context.Context, m *mirror, p *generation) error {
-	if err := w.machine(ctx, "delete", "--name", p.name, "--force").Run(); err != nil {
-		return fmt.Errorf("discard %s: %w", p.name, err)
+	// A prepared image still depends on its clean source, even when stopped.
+	if p == m.clean && m.parent != nil && m.parent.image == p.image {
+		if err := w.discard(ctx, m, m.parent); err != nil {
+			return err
+		}
+	}
+	if err := w.deleteParent(ctx, p.name); err != nil {
+		return err
 	}
 	if p == m.clean {
 		m.clean = nil
@@ -182,8 +220,13 @@ func (w *worker) parkOthers(ctx context.Context, keep string) error {
 			// machine retains the disk and socket mapping, not its processes.
 			if err := w.machine(ctx, "stop", "--name", p.name).Run(); err != nil {
 				log.Printf("stop %s: %v; discarding", p.name, err)
+				selected := m.parent != nil && m.parent.name == keep
 				if err := w.discard(ctx, m, p); err != nil {
 					return err
+				}
+				if selected && m.parent == nil {
+					// Discarding the source also removed the selected branch.
+					return errors.Join(errNoFallback, err)
 				}
 			} else {
 				p.stopped = true
@@ -196,6 +239,8 @@ func (w *worker) parkOthers(ctx context.Context, keep string) error {
 func (w *worker) maintain(ctx context.Context, now time.Time) error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	ctx, cancel := context.WithTimeout(ctx, imageTimeout+prepareTimeout+2*time.Minute)
+	defer cancel()
 	// The host post-bootstrap hook removes this only after child cleanup.
 	if _, err := os.Stat(filepath.Join(w.home, "parent")); !errors.Is(err, fs.ErrNotExist) {
 		return err

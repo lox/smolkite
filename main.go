@@ -275,10 +275,7 @@ func run(service context.Context, dir string, opt options) (result error) {
 			for {
 				select {
 				case now := <-ticker.C:
-					tick, cancel := context.WithTimeout(idle, 7*time.Minute)
-					err := w.maintain(tick, now)
-					cancel()
-					if err != nil {
+					if err := w.maintain(idle, now); err != nil {
 						fail(fmt.Errorf("worker maintenance: %w", err))
 						return
 					}

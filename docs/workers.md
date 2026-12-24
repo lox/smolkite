@@ -66,10 +66,19 @@ The cgroup limit remains essential.
 
 ## Recover space and interrupted work
 
+For each image project, the worker keeps one clean disk and at most one
+prepared branch. Both VMs run briefly while SmolVM creates the branch. The
+worker stops the clean VM before running the installer. Nightly refreshes
+reuse the clean disk. Switching image aliases or evicting the project removes
+the prepared branch before its source.
+
+Once the worker has the slot, it allows up to 13 minutes for job setup or
+12 minutes for a nightly refresh, including Git, image setup and preparation.
+Buildkite's own job timeout still applies. If the worker can't confirm that
+it removed a failed installer, it rejects the job rather than run both VMs.
+
 Between jobs, the worker evicts the least recently used project and its
 mirror first until both disk thresholds hold or only the base remains.
-An image project can keep two disks: one prepared and one clean. Only one
-project VM runs at a time alongside the Alpine base and the current job.
 If eviction removes the selected parent, Alpine jobs can use the base with
 their verified checkout. Image jobs fail rather than switch distributions.
 Branch builds can fall back to archive caching; PRs cannot.
